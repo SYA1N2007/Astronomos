@@ -88,6 +88,26 @@ function renderBlock(block, t, width, frame) {
         if (A.stripAnsi(line).startsWith('│')) { out.push(INDENT + line); continue; }
         for (const w of A.wrapText(line, inner)) out.push(INDENT + w);
       }
+
+      // 回复内容下方的页脚行：[复制] [撤回] · N tok · cache N
+      if (!block.streaming && block.text) {
+        const parts = [];
+        parts.push(A.fg(t.faint) + A.dim + '[复制]' + A.reset);
+        parts.push(A.fg(t.faint) + A.dim + '[撤回]' + A.reset);
+        if (block.usage) {
+          const u = block.usage;
+          const total = u.total_tokens || 0;
+          const cached = u.prompt_tokens_details?.cached_tokens || 0;
+          if (total > 0) {
+            parts.push(A.fg(t.faint) + A.dim + `${total} tok` + A.reset);
+            if (cached > 0) {
+              parts.push(A.fg(t.faint) + A.dim + `cache ${cached}` + A.reset);
+            }
+          }
+        }
+        const footer = parts.join(A.fg(t.faint) + A.dim + ' · ' + A.reset);
+        out.push(INDENT + A.fg(t.faint) + A.dim + footer + A.reset);
+      }
       break;
     }
 

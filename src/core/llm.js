@@ -81,6 +81,9 @@ function finalizeToolCalls(acc) {
  */
 async function streamChat(opts) {
   let lastErr;
+  // 重试总时长上限。默认 90s：3 次重试 + 退避 + 每次 120s 超时，
+  // 不设上限的话最坏情况会挂 6 分钟，用户以为死了。
+  const deadline = Date.now() + (opts.retryDeadlineMs ?? 90000);
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     try {
@@ -90,11 +93,17 @@ async function streamChat(opts) {
       const aborted = opts.signal?.aborted;
       if (aborted) throw err;
       if (!err.retryable || attempt === MAX_RETRIES) throw err;
+      if (Date.now() > deadline) {
+        throw new LLMError('重试总时长已用尽，放弃', { retryable: false });
+      }
 
       const backoff = Math.min(8000, 500 * 2 ** attempt) + Math.random() * 250;
       if (opts.onRetry) {
         opts.onRetry({ attempt: attempt + 1, delayMs: Math.round(backoff), error: err });
       }
+      // 重试意味着上一轮可能已经吐了一部分内容。必须先让上层清空，
+      // 否则两次输出会拼在一起，用户看到重复文本。
+      if (opts.onReset) opts.onReset({ attempt: attempt + 1, reason: err.message });
       await sleep(backoff);
     }
   }
@@ -207,7 +216,16 @@ async function streamChatOnce(opts) {
 
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (readErr) {
+        // 连接中断 / 代理掐断：视为可重试。上层会收到 onReset 清掉
+        // 这一轮已输出的内容，避免重试后文本重复。
+        if (signal && signal.aborted) throw readErr;
+        throw new LLMError(`流中断：${readErr.message}`, { retryable: true });
+      }
+      const { done, value } = chunk;
       if (done) break;
 
       buffer += decoder.decode(value, { stream: true });

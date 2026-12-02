@@ -24,6 +24,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--help' || a === '-h') out.help = true;
     else if (a === '--plain') out.plain = true;
+    else if (a === '--fresh') out.fresh = true;
     else if (a === '--no-color') out.noColor = true;
     else if (a === '--theme' || a === '-t') out.theme = argv[++i];
     else if (a === '--model' || a === '-m') out.model = argv[++i];
@@ -84,6 +85,18 @@ function main() {
 
   const theme = args.theme || cfg.ui.theme;
   const agent = new Agent({ config: cfg });
+
+  // 恢复上次对话。--fresh 可跳过。
+  if (!args.fresh) {
+    const { restored, dropped } = agent.restoreSession();
+    if (restored > 0) {
+      process.stdout.write(
+        `已恢复上次对话（${restored} 条消息` +
+        (dropped ? `，丢弃 ${dropped} 条无效` : '') +
+        '）。输入新指令继续，或 /reset 清空。\n'
+      );
+    }
+  }
 
   const uiOptions = {
     agent,

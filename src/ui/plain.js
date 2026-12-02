@@ -90,6 +90,27 @@ class PlainUI {
       process.stdout.write(A.fg(t.err) + `  ✖ ${message}` + A.reset + '\n');
     });
 
+    a.on('info', ({ text }) => {
+      process.stdout.write(A.fg(t.muted) + `  · ${text}` + A.reset + '\n');
+    });
+
+    a.on('compaction', ({ before, after, dropped }) => {
+      process.stdout.write(A.fg(t.muted)
+        + `  · 上下文压缩 ${before} → ${after} token（合并 ${dropped} 条）` + A.reset + '\n');
+    });
+
+    a.on('retry', ({ attempt, delayMs }) => {
+      process.stdout.write(A.fg(t.warn)
+        + `  · 第 ${attempt} 次重试，等待 ${delayMs}ms` + A.reset + '\n');
+    });
+
+    a.on('assistant:rewrite', () => {
+      if (this.inStream) {
+        process.stdout.write('\n');
+        this.inStream = false;
+      }
+    });
+
     a.on('done', ({ reason }) => {
       if (reason !== 'completed') {
         process.stdout.write(A.fg(t.muted) + `[${reason}]\n` + A.reset);

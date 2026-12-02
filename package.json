@@ -1,6 +1,6 @@
 {
   "name": "personal-agent",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Open-source autonomous AI agent — uncensored, personal, CLI-based",
   "main": "src/cli.js",
   "bin": {
@@ -13,6 +13,8 @@
     "test": "node test.js",
     "test:e2e": "node test-e2e.js",
     "test:native": "node test-native-e2e.js",
+    "test:v121": "node test-v121.js",
+    "test:v122": "node test-v122.js",
     "test:security": "node test-security.js",
     "test:v12": "node test-v12.js",
     "demo": "node demo.js"

@@ -102,7 +102,13 @@ New env vars:
 | `AGENT_COMPACT_THRESHOLD` | `0.75` | Trigger compaction at this fraction of the budget |
 | `AGENT_COMPACT_KEEP` | `6` | Recent messages kept verbatim after compaction |
 
-Test suites: `npm test`, `npm run test:v12`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`.
+Test suites: `npm test`, `npm run test:v12`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`, `npm run test:v121`, `npm run test:v122`.
+
+## Session & Cancellation
+
+- On startup the agent restores the previous conversation from `data/conversation.json`, dropping any orphaned tool messages that would make a native API request fail. Use `--fresh` to skip, `/reset` to clear.
+- Ctrl+C now reports `aborted` instead of `error`, and rolls back a user message that produced no reply so it does not pollute the next turn.
+- Retries have a total time budget (90s by default) so a flaky endpoint cannot hang the session for minutes.
 
 ## Uncensored Mode
 

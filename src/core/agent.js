@@ -191,6 +191,91 @@ class Agent extends EventEmitter {
     this.lastContextTokens = 0;
   }
 
+  /**
+   * 从上次的 conversation.json 恢复对话历史。
+   *
+   * 原版 saveConversation 只写不读，等于白存。恢复时要校验结构：
+   *   - 每条消息必须有 role 和 content
+   *   - tool 消息的 toolCallId 必须能在前面的 assistant(toolCalls) 里找到，
+   *     否则原生 API 会拒绝整段请求
+   * 校验失败的条目直接丢弃，宁可少恢复也不要发一个必失败的请求。
+   *
+   * @returns {{restored:number, dropped:number}}
+   */
+  restoreSession() {
+    const dir = this.config.memoryDir || './data';
+    const file = require('path').join(dir, 'conversation.json');
+    let raw;
+    try {
+      raw = require('fs').readFileSync(file, 'utf-8');
+    } catch {
+      return { restored: 0, dropped: 0 };
+    }
+
+    let messages;
+    try {
+      messages = JSON.parse(raw);
+    } catch {
+      return { restored: 0, dropped: 0 };
+    }
+    if (!Array.isArray(messages)) return { restored: 0, dropped: 0 };
+
+    const seenCallIds = new Set();
+    const history = [];
+    let dropped = 0;
+
+    for (const m of messages) {
+      if (!m || typeof m.role !== 'string' || typeof m.content !== 'string') {
+        dropped++;
+        continue;
+      }
+
+      if (m.role === 'tool') {
+        // 悬空的 tool 结果：原生 API 会 400，直接丢弃
+        if (!m.toolCallId || !seenCallIds.has(m.toolCallId)) {
+          dropped++;
+          continue;
+        }
+      }
+
+      if (m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length) {
+        for (const tc of m.toolCalls) {
+          if (tc && tc.id) seenCallIds.add(tc.id);
+        }
+      }
+
+      history.push({
+        role: m.role,
+        content: m.content,
+        ...(m.toolCalls ? { toolCalls: m.toolCalls } : {}),
+        ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
+        ...(m.toolName ? { toolName: m.toolName } : {}),
+      });
+    }
+
+    this.history = history;
+    this.toolSeq = history.filter((m) => m.role === 'tool').length;
+    return { restored: history.length, dropped };
+  }
+
+  /**
+   * emit 'error' 的安全包装。
+   * EventEmitter 对 error 事件特殊处理：没有监听器时会直接 throw。
+   * 作为库，不能要求调用方必须监听 error 才能不崩。
+   */
+  _emitError(payload) {
+    if (this.listenerCount('error') > 0) {
+      this.emit('error', payload);
+    } else {
+      // 没人监听就降级为普通事件，并把错误写进历史，避免静默丢失
+      this.emit('info', { text: payload.message });
+      this.history.push({
+        role: 'assistant',
+        content: `[error] ${payload.message}`,
+      });
+    }
+  }
+
   abort() {
     if (this.abortCtrl) this.abortCtrl.abort();
   }
@@ -323,6 +408,7 @@ class Agent extends EventEmitter {
         });
 
         let nativeCalls = [];
+        let llmUsage = null;
         try {
           const result = await this._callLLM({
             messages: this.buildMessages(''),
@@ -330,11 +416,19 @@ class Agent extends EventEmitter {
             onText: (d, acc) => { fullText = acc; },
           });
           nativeCalls = result.toolCalls || [];
+          llmUsage = result.usage || null;
           if (result.content && !fullText) fullText = result.content;
           if (result.usage) this.emit('usage', result.usage);
         } catch (err) {
-          this.emit('error', { message: err.message });
-          reason = 'error';
+          // abort 会让 fetch 抛 AbortError。要识别成 'aborted' 而不是 'error'，
+          // 否则 UI 显示"出错"而不是"已取消"。
+          if (this.abortCtrl?.signal.aborted) {
+            reason = 'aborted';
+            this.emit('info', { text: '已取消' });
+          } else {
+            this._emitError({ message: err.message });
+            reason = 'error';
+          }
           break;
         }
 
@@ -346,7 +440,11 @@ class Agent extends EventEmitter {
           ? nativeCalls.map((c) => ({ name: c.name, arguments: c.arguments, id: c.id }))
           : outcome.toolCalls.map((c) => ({ name: c.name, arguments: c.arguments }));
 
-        this.emit('assistant:end', { text, hasToolCalls: calls.length > 0 });
+        this.emit('assistant:end', {
+          text,
+          hasToolCalls: calls.length > 0,
+          usage: llmUsage,
+        });
 
         if (!calls.length) {
           finalText = text;
@@ -393,11 +491,24 @@ class Agent extends EventEmitter {
         }
       }
     } catch (err) {
-      this.emit('error', { message: err.message });
-      reason = 'error';
+      if (this.abortCtrl?.signal.aborted) {
+        reason = 'aborted';
+      } else {
+        this._emitError({ message: err.message });
+        reason = 'error';
+      }
     } finally {
       this.busy = false;
       this.abortCtrl = null;
+
+      // 任务没完成且这一轮一条回复都没产生时，丢掉刚 push 的 user 消息。
+      // 否则历史里会留下"问了但没人答"的孤立消息，污染下一轮上下文。
+      if (reason !== 'completed' && reason !== 'max_iterations'
+        && this.history.length === 1 && this.history[0].role === 'user'
+        && this.history[0].content === userInput) {
+        this.history.pop();
+      }
+
       try {
         this.memory.saveConversation(this.history);
       } catch { /* ignore */ }
@@ -425,6 +536,12 @@ class Agent extends EventEmitter {
         router.push(delta);
       },
       onRetry: (info) => this.emit('retry', info),
+      onReset: () => {
+        // 重试前丢弃这一轮已经解析/显示的内容
+        router.reset();
+        if (onText) onText('', '');
+        this.emit('assistant:rewrite', {});
+      },
     });
 
     try {

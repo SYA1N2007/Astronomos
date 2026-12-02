@@ -45,6 +45,12 @@ class App {
     this.startedAt = 0;
     this.tokenChars = 0;
     this.msgCount = 0;
+    this.lastUsage = null;
+    this.contextTokens = 0;
+    this.contextBudget = 0;
+    this.contextRatio = 0;
+    this.compactWarned = false;
+    this.lastCompact = null;
   }
 
   // ------------------------------------------------------------ 生命周期
@@ -150,10 +156,11 @@ class App {
       this._schedule();
     });
 
-    a.on('assistant:end', ({ text, hasToolCalls }) => {
+    a.on('assistant:end', ({ text, hasToolCalls, usage }) => {
       if (this.currentAssistant) {
         this.currentAssistant.text = text;
         this.currentAssistant.streaming = false;
+        this.currentAssistant.usage = usage || null;
         // 纯工具调用轮次，正文为空 → 把空气泡删掉
         if (!text.trim() && hasToolCalls) {
           const idx = this.state.blocks.indexOf(this.currentAssistant);
@@ -200,6 +207,30 @@ class App {
 
     a.on('usage', (usage) => {
       this.lastUsage = usage;
+    });
+
+    a.on('context', ({ tokens, budget, ratio }) => {
+      this.contextTokens = tokens;
+      this.contextBudget = budget;
+      this.contextRatio = ratio;
+      // 接近上限时提醒用户，压缩即将发生
+      if (ratio >= 0.75 && !this.compactWarned) {
+        this.compactWarned = true;
+        this._pushInfo(`上下文已用 ${Math.round(ratio * 100)}%，即将自动压缩`);
+      }
+      if (ratio < 0.5) this.compactWarned = false;
+      this._schedule();
+    });
+
+    a.on('compaction', ({ before, after, dropped }) => {
+      this.compactWarned = false;
+      this.lastCompact = `${before}→${after}`;
+      this._pushInfo(`上下文已压缩：${before} → ${after} token，合并 ${dropped} 条消息`);
+      this._schedule();
+    });
+
+    a.on('retry', ({ attempt, delayMs }) => {
+      this._pushInfo(`请求失败，${delayMs}ms 后第 ${attempt} 次重试`);
     });
 
     a.on('done', ({ reason }) => {
@@ -269,10 +300,73 @@ class App {
 
   _onKey(str, key) {
     if (!key) return;
+    // 不忙且输入为空时，单键快捷操作
+    if (!this.busy && this.editor.value === '' && str && str.length === 1) {
+      if (str === 'u') { this._undoLast(); return; }
+      if (str === 'y') { this._copyLast(); return; }
+      if (str === 'm') {
+        this.editor.value = '/model ';
+        this.editor.cursor = this.editor.value.length;
+        this.state.input = { value: this.editor.value, cursor: this.editor.cursor };
+        this._schedule();
+        return;
+      }
+    }
     // 滚轮 / 方向键交给编辑器，其余也交给它
     this.editor.handleKey(str, key);
     // PgUp/PgDn 已在编辑器里以 'scroll' 事件抛出
     if (key.name === 'pageup' || key.name === 'pagedown') return;
+  }
+
+  /** 撤回最后一条助手消息（连同其工具调用） */
+  _undoLast() {
+    // 从 blocks 末尾往前找到最后一条 assistant
+    for (let i = this.state.blocks.length - 1; i >= 0; i--) {
+      if (this.state.blocks[i].type === 'assistant' && !this.state.blocks[i].streaming) {
+        const removed = this.state.blocks.splice(i, 1);
+        // 同时移除这条 assistant 前面的 tool 块
+        for (let j = i - 1; j >= 0 && this.state.blocks[j].type === 'tool'; j--) {
+          this.state.blocks.splice(j, 1);
+        }
+        this._pushInfo(`已撤回：${String(removed[0].text || '').slice(0, 40)}…`);
+        this._schedule();
+        return;
+      }
+    }
+    this._pushInfo('没有可撤回的消息');
+    this._schedule();
+  }
+
+  /** 复制最后一条助手消息到剪贴板 */
+  _copyLast() {
+    for (let i = this.state.blocks.length - 1; i >= 0; i--) {
+      if (this.state.blocks[i].type === 'assistant' && !this.state.blocks[i].streaming) {
+        const text = this.state.blocks[i].text || '';
+        if (!text) { this._pushInfo('没有可复制的内容'); return; }
+        this._clipboardWrite(text);
+        this._pushInfo('已复制到剪贴板');
+        this._schedule();
+        return;
+      }
+    }
+    this._pushInfo('没有可复制的内容');
+    this._schedule();
+  }
+
+  /** 写剪贴板：Windows 用 clip，macOS 用 pbcopy，Linux 用 xclip */
+  _clipboardWrite(text) {
+    try {
+      const { execSync } = require('child_process');
+      if (process.platform === 'win32') {
+        execSync('clip', { input: text, encoding: 'utf-8' });
+      } else if (process.platform === 'darwin') {
+          execSync('pbcopy', { input: text, encoding: 'utf-8' });
+        } else {
+          execSync('xclip -selection clipboard', { input: text, encoding: 'utf-8' });
+        }
+    } catch {
+      this._pushInfo('剪贴板写入失败');
+    }
   }
 
   async _onSubmit(text) {
@@ -306,7 +400,8 @@ class App {
 
     switch (cmd) {
       case 'help':
-        this._pushInfo('/help  命令列表　/theme [名称]  切换主题　/clear  清屏　/reset  重置上下文　/exit  退出');
+        this._pushInfo('/help  命令列表　/model [名称]  切换模型　/theme [名称]  切换主题　/clear  清屏　/reset  重置上下文　/exit  退出');
+        this._pushInfo('快捷键：u 撤回　y 复制　m 切换模型');
         this._pushInfo(`可用主题：${listThemes().join(' / ')}`);
         break;
 
@@ -332,6 +427,19 @@ class App {
         this.agent.reset();
         this._pushInfo('上下文已重置');
         break;
+
+      case 'model': {
+        if (!arg) {
+          this._pushInfo(`当前模型：${this.header.model || '未设置'}`);
+          this._pushInfo('用法：/model <模型名>');
+          break;
+        }
+        this.header.model = arg;
+        this.state.header.model = arg;
+        this._pushInfo(`模型切换为 ${arg}`);
+        this._schedule();
+        break;
+      }
 
       case 'exit':
       case 'quit':
@@ -368,19 +476,25 @@ class App {
   }
 
   _statusText() {
+    const t = this.theme;
     const parts = [];
     const model = this.header.model || 'llm';
-    parts.push(model);
+    parts.push(A.fg(t.muted) + model + A.reset);
+    parts.push(A.fg(t.faint) + A.dim + '[m 切换]' + A.reset);
 
     if (this.busy) {
       const secs = ((Date.now() - this.startedAt) / 1000).toFixed(1);
-      const tok = Math.round(this.tokenChars / 4);
       parts.push(`${secs}s`);
-      if (tok > 0) parts.push(`~${tok} tok`);
-    } else if (this.lastUsage && this.lastUsage.total_tokens) {
-      parts.push(`${this.lastUsage.total_tokens} tok`);
     }
-    return parts.join(' · ');
+    if (this.contextTokens && this.contextBudget) {
+      const pct = Math.round((this.contextTokens / this.contextBudget) * 100);
+      const color = this.contextRatio >= 0.75 ? t.warn : t.muted;
+      parts.push(A.fg(color) + `ctx ${pct}%` + A.reset);
+    }
+    if (this.lastCompact) {
+      parts.push(A.fg(t.faint) + A.dim + `压缩 ${this.lastCompact}` + A.reset);
+    }
+    return parts.join('  ·  ');
   }
 
   _render() {
