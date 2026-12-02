@@ -1,0 +1,14 @@
+{
+  "name": "personal-agent",
+  "version": "1.0.0",
+  "description": "Open-source autonomous AI agent — uncensored, personal, CLI-based",
+  "main": "src/core/agent.js",
+  "bin": {
+    "personal-agent": "src/core/agent.js"
+  },
+  "scripts": {
+    "start": "node src/core/agent.js",
+    "dev": "node src/core/agent.js"
+  },
+  "license": "MIT"
+}
