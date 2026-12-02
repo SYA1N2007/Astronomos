@@ -1,0 +1,157 @@
+'use strict';
+
+/**
+ * 工具的 JSON Schema 定义。
+ *
+ * 原生 function calling 用这份 schema 约束模型输出；
+ * 文本协议降级模式下，schema 里的 description 也会拼进系统提示词，
+ * 让模型知道每个参数是什么类型、是否必填。
+ *
+ * 原则：描述要写"什么时候用"，不只是"是什么"。模型选错工具大多是因为
+ * 描述里没说清适用场景。
+ */
+
+const TOOL_SCHEMAS = [
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a UTF-8 text file inside the workspace. Use this before editing a file. Returns the full content, or an error if the file is missing, too large, or outside the workspace.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: {
+            type: 'string',
+            description: 'Path relative to the workspace root. Forward or back slashes both work.',
+          },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'edit_file',
+      description: 'Replace exact snippets in an existing file. Prefer this over write_file for any change to an existing file: it only sends the changed region, so it is safer and cheaper. Each search string must match exactly one place in the file. Include enough surrounding context to make it unique.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: {
+            type: 'string',
+            description: 'Path of the file to edit, relative to the workspace root.',
+          },
+          edits: {
+            type: 'array',
+            description: 'One or more search/replace pairs, applied in order.',
+            items: {
+              type: 'object',
+              properties: {
+                search: {
+                  type: 'string',
+                  description: 'Exact text to find, including indentation and line breaks. Must be unique in the file.',
+                },
+                replace: {
+                  type: 'string',
+                  description: 'Text that replaces the matched region. Use an empty string to delete.',
+                },
+              },
+              required: ['search', 'replace'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['path', 'edits'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: 'Create a new file, or overwrite an existing one entirely. Only use this for brand-new files; for edits to existing files use edit_file instead.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Path relative to the workspace root.' },
+          content: { type: 'string', description: 'Full file content to write.' },
+        },
+        required: ['path', 'content'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_dir',
+      description: 'List entries in a directory. Use this to discover project structure before guessing file paths.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Directory path relative to the workspace root. Defaults to the root.' },
+        },
+        required: [],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'exec_command',
+      description: 'Run an allowlisted command without a shell. Use this to run tests, builds, or git. Shell syntax (pipes, &&, redirects) is NOT supported; pass the program and its arguments separately.',
+      parameters: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: 'Program name only, e.g. "node", "git", "npm". No spaces, no shell operators.' },
+          args: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Arguments as separate array items, e.g. ["--version"] or ["test", "-v"].',
+          },
+          cwd: { type: 'string', description: 'Working directory relative to the workspace root. Defaults to the root.' },
+        },
+        required: ['command'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_code',
+      description: 'Search file contents with a regular expression. Use this to find where a symbol is defined or used across the project.',
+      parameters: {
+        type: 'object',
+        properties: {
+          dir: { type: 'string', description: 'Directory to search, relative to the workspace root.' },
+          pattern: { type: 'string', description: 'JavaScript regular expression source, e.g. "function\\s+\\w+".' },
+          include: { type: 'string', description: 'Glob to include, e.g. "*.js" or "**/*.ts". Defaults to all files.' },
+          exclude: { type: 'string', description: 'Glob to exclude, e.g. "*.min.js".' },
+        },
+        required: ['dir', 'pattern'],
+        additionalProperties: false,
+      },
+    },
+  },
+];
+
+/** 文本协议模式下，把 schema 渲染成提示词里的人类可读描述 */
+function describeToolsForPrompt(schemas = TOOL_SCHEMAS) {
+  return schemas.map((s) => {
+    const fn = s.function;
+    const props = fn.parameters?.properties || {};
+    const required = new Set(fn.parameters?.required || []);
+    const params = Object.entries(props).map(([key, def]) => {
+      const mark = required.has(key) ? '' : '?';
+      const type = def.type === 'array' ? 'array' : (def.type || 'any');
+      return `  - ${key}${mark} (${type}): ${def.description || ''}`;
+    }).join('\n');
+    return `- \`${fn.name}\` — ${fn.description}\n${params}`;
+  }).join('\n\n');
+}
+
+module.exports = { TOOL_SCHEMAS, describeToolsForPrompt };

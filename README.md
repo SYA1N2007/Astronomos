@@ -86,6 +86,24 @@ Tool calls are constrained by the runtime, not by the system prompt:
 
 Run `npm run test:security` to verify the sandbox. Note that allowlisted interpreters (`node`, `python`) can still execute arbitrary code by design — the boundary is the workspace directory and the absence of a shell.
 
+## v1.2 Changes
+
+- **Native function calling** with automatic fallback to the text protocol for providers that reject `tools`.
+- **Context compaction** based on a token budget, instead of dropping the oldest messages. The compaction prompt is standalone in `src/prompts/compaction.js`; tune it there.
+- **`edit_file`** with SEARCH/REPLACE blocks. Prefer it over `write_file` when changing existing files.
+- **Retry with backoff** on 429/5xx and network errors.
+
+New env vars:
+
+| Env Var | Default | Description |
+|---------|---------|-------------|
+| `AGENT_NATIVE_TOOLS` | `1` | Set to `0` to force the text protocol |
+| `AGENT_MAX_CONTEXT_TOKENS` | `32000` | Context budget; compaction triggers below it |
+| `AGENT_COMPACT_THRESHOLD` | `0.75` | Trigger compaction at this fraction of the budget |
+| `AGENT_COMPACT_KEEP` | `6` | Recent messages kept verbatim after compaction |
+
+Test suites: `npm test`, `npm run test:v12`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`.
+
 ## Uncensored Mode
 
 This project intentionally operates without content filters. The system prompt instructs the LLM to:

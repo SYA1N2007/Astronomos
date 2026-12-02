@@ -132,6 +132,16 @@ class App {
       this._stick();
     });
 
+    // 原生调用被拒、降级重试时，清掉第一次尝试已经显示了一半的文本
+    a.on('assistant:rewrite', () => {
+      if (this.currentAssistant) {
+        this.currentAssistant.text = '';
+      }
+      this.tokenChars = 0;
+      this._stick();
+      this._schedule();
+    });
+
     a.on('assistant:delta', ({ text }) => {
       if (!this.currentAssistant) return;
       this.currentAssistant.text = text;

@@ -1,6 +1,6 @@
 {
   "name": "personal-agent",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Open-source autonomous AI agent — uncensored, personal, CLI-based",
   "main": "src/cli.js",
   "bin": {
@@ -12,7 +12,9 @@
     "dev": "node src/cli.js",
     "test": "node test.js",
     "test:e2e": "node test-e2e.js",
+    "test:native": "node test-native-e2e.js",
     "test:security": "node test-security.js",
+    "test:v12": "node test-v12.js",
     "demo": "node demo.js"
   },
   "license": "MIT"

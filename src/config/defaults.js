@@ -15,8 +15,15 @@ const config = {
 
   // Agent 行为
   maxIterations: Number(process.env.AGENT_MAX_ITERATIONS) || 20,
-  maxContextMessages: Number(process.env.AGENT_MAX_CONTEXT) || 50,
   toolExecutionTimeoutMs: Number(process.env.AGENT_TOOL_TIMEOUT) || 30000,
+
+  // 原生 function calling。设 AGENT_NATIVE_TOOLS=0 可强制走文本协议
+  enableNativeTools: process.env.AGENT_NATIVE_TOOLS !== '0',
+
+  // 上下文预算（token）。超阈值时压缩历史，而不是直接截断
+  maxContextTokens: Number(process.env.AGENT_MAX_CONTEXT_TOKENS) || 32000,
+  compactThreshold: Number(process.env.AGENT_COMPACT_THRESHOLD) || 0.75,
+  compactKeepRecent: Number(process.env.AGENT_COMPACT_KEEP) || 6,
 
   // 记忆持久化目录
   memoryDir: process.env.AGENT_DATA_DIR || './data',

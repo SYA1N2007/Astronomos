@@ -1,13 +1,13 @@
 'use strict';
 
 /**
- * Agent 核心 —— 事件驱动 + 流式。
+ * Agent 核心 —— 事件驱动 + 流式 + 原生 function calling。
  *
- * 相比原版的变化：
- *   1. 不再是「console.log 满天飞」，而是继承 EventEmitter，UI 层订阅事件
- *   2. LLM 调用改为流式，逐 delta 抛事件
- *   3. 流式过程中实时识别 TOOL: 文本协议，把工具调用从正文里剥离出来
- *   4. 支持 AbortSignal 取消（Ctrl+C 能真正打断正在跑的请求）
+ * v1.2 的四个变化：
+ *   1. 优先走原生 tools / tool_calls；服务端不支持时自动降级到文本协议
+ *   2. 上下文按 token 预算压缩，而不是粗暴 slice
+ *   3. 编辑走 edit_file（SEARCH/REPLACE），write_file 只用于新建
+ *   4. LLM 调用失败有退避重试（在 llm.js 里）
  *
  * 事件契约（UI 层只依赖这些）：
  *   'iteration'       { n, max }
@@ -16,6 +16,9 @@
  *   'assistant:end'   { text, hasToolCalls }
  *   'tool:start'      { id, name, args }
  *   'tool:end'        { id, name, ok, duration, result, preview }
+ *   'compaction'      { before, after, dropped }
+ *   'context'         { tokens, budget, ratio }
+ *   'retry'           { attempt, delayMs, error }
  *   'error'           { message }
  *   'done'            { reason }
  */
@@ -24,15 +27,17 @@ const { EventEmitter } = require('events');
 const config = require('../config/defaults');
 const { MemoryManager } = require('../memory/memory');
 const { ToolRegistry } = require('../tools/registry');
-const { streamChat } = require('./llm');
-const SYSTEM_PROMPT = require('./system-prompt');
+const { streamChat, LLMError } = require('./llm');
+const { estimateMessages, estimateTokens } = require('./tokens');
+const { compactHistory, shouldCompact } = require('./compaction');
+const { COMPACTION_SYSTEM_PROMPT } = require('../prompts/compaction');
+const { buildSystemPrompt } = require('../prompts/system');
 
-// ---------------------------------------------------------------- 工具调用解析
+// ---------------------------------------------------------------- 文本协议（降级用）
 
 function tryParseJson(str) {
   try { return JSON.parse(str); } catch { /* fallthrough */ }
 
-  // 退路 1：从里面抠出第一个平衡的 {...}
   const start = str.indexOf('{');
   if (start >= 0) {
     let depth = 0;
@@ -58,15 +63,10 @@ function tryParseJson(str) {
     }
   }
 
-  // 退路 2：单引号 JSON
   try { return JSON.parse(str.replace(/'/g, '"')); } catch { /* ignore */ }
   return null;
 }
 
-/**
- * 解析 TOOL:/PARAMS: 文本协议。
- * 兼容模型把 JSON 写成多行、带 markdown 围栏、用 --- 分隔等情况。
- */
 function parseToolCalls(text) {
   if (!text) return [];
 
@@ -83,31 +83,33 @@ function parseToolCalls(text) {
     const pIdx = block.search(/PARAMS\s*:/);
     if (pIdx >= 0) {
       let jsonStr = block.slice(pIdx).replace(/^PARAMS\s*:/, '').trim();
-      // 去掉尾部围栏
       jsonStr = jsonStr.replace(/```\s*$/g, '').trim();
       const parsed = tryParseJson(jsonStr);
       params = parsed && typeof parsed === 'object' ? parsed : { raw: jsonStr };
     }
 
-    calls.push({ name, params });
+    // params 是 v1.1 的字段名，arguments 对齐原生 function calling。
+    // 两个都给，避免破坏已有的调用方和测试。
+    calls.push({ name, params, arguments: params });
   }
 
   return calls;
 }
 
-// ---------------------------------------------------------------- 流式路由
-
 /**
- * 决定流式文本该进正文，还是该被当成工具调用吃掉。
- *
- * 状态机：
- *   undecided → 看开头几个字符像不像 TOOL:
- *   text      → 逐字输出，但留意正文中间突然出现的 ---\nTOOL:
- *   tool      → 整段缓存，结束后统一解析
+ * 流式文本路由：决定这段 delta 是正文还是工具协议。
+ * 只在降级模式（或原生调用返回空）时使用。
  */
 class StreamRouter {
   constructor(onText) {
     this.onText = onText;
+    this.buffer = '';
+    this.emitted = 0;
+    this.mode = 'undecided';
+  }
+
+  /** 降级重试前清空已积累的状态 */
+  reset() {
     this.buffer = '';
     this.emitted = 0;
     this.mode = 'undecided';
@@ -127,14 +129,12 @@ class StreamRouter {
         this.mode = 'tool';
         return;
       }
-      // 可能是 "TOO"、"TOOL" 这种还没收全的前缀
       if (head.length < 5 && 'TOOL:'.startsWith(head)) return;
 
       this.mode = 'text';
     }
 
     if (this.mode === 'text') {
-      // 正文里出现工具块 → 从那里切开
       const marker = /\n\s*-{3,}\s*\n\s*TOOL:|^\s*TOOL:/m;
       const rest = this.buffer.slice(this.emitted);
       const hit = marker.exec(rest);
@@ -149,7 +149,6 @@ class StreamRouter {
         return;
       }
 
-      // 保留 10 个字符的尾巴，防止把半个 "---\nTOOL:" 提前吐出去
       const safe = this.buffer.length - 10;
       if (safe > this.emitted) {
         const piece = this.buffer.slice(this.emitted, safe);
@@ -186,6 +185,10 @@ class Agent extends EventEmitter {
     this.abortCtrl = null;
     this.busy = false;
     this.toolSeq = 0;
+
+    // 原生工具调用是否可用。首次判定不支持后永久降级为文本协议。
+    this.nativeTools = this.config.enableNativeTools !== false;
+    this.lastContextTokens = 0;
   }
 
   abort() {
@@ -196,29 +199,89 @@ class Agent extends EventEmitter {
     this.history.length = 0;
   }
 
+  /** 把历史转成 messages 数组；按当前模式选择 tool 消息格式 */
   buildMessages(userInput) {
-    const msgs = [{ role: 'system', content: SYSTEM_PROMPT }];
+    const msgs = [{ role: 'system', content: buildSystemPrompt({ nativeTools: this.nativeTools }) }];
+    const native = this.nativeTools;
 
-    // 上下文裁剪：保留最近 N 条，避免超长
-    const max = this.config.maxContextMessages || 50;
-    const trimmed = this.history.length > max
-      ? this.history.slice(-max)
-      : this.history;
-
-    for (const m of trimmed) {
+    for (const m of this.history) {
       if (m.role === 'tool') {
-        // 工具结果以 user 身份回灌，兼容不支持 tool role 的模型
-        msgs.push({
-          role: 'user',
-          content: `[TOOL RESULT: ${m.toolName || 'tool'}]\n${m.content}`,
-        });
-      } else {
-        msgs.push({ role: m.role, content: m.content });
+        if (native && m.toolCallId) {
+          msgs.push({
+            role: 'tool',
+            tool_call_id: m.toolCallId,
+            content: m.content,
+          });
+        } else {
+          msgs.push({
+            role: 'user',
+            content: `[TOOL RESULT: ${m.toolName || 'tool'}]\n${m.content}`,
+          });
+        }
+        continue;
       }
+
+      if (m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length && native) {
+        msgs.push({
+          role: 'assistant',
+          content: m.content || null,
+          tool_calls: m.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: 'function',
+            function: { name: tc.name, arguments: JSON.stringify(tc.arguments || {}) },
+          })),
+        });
+        continue;
+      }
+
+      msgs.push({ role: m.role, content: m.content });
     }
 
-    msgs.push({ role: 'user', content: userInput });
+    if (userInput) msgs.push({ role: 'user', content: userInput });
     return msgs;
+  }
+
+  /** 超预算时压缩上下文 */
+  async maybeCompact() {
+    const budget = this.config.maxContextTokens;
+    if (!budget) return;
+
+    const probe = this.buildMessages('');
+    const tokens = estimateMessages(probe);
+
+    if (!shouldCompact(probe, {
+      maxTokens: budget,
+      threshold: this.config.compactThreshold,
+      reserve: this.config.maxTokens,
+    })) {
+      return;
+    }
+
+    const result = await compactHistory({
+      history: this.history,
+      keepRecent: this.config.compactKeepRecent,
+      summarize: async (text) => {
+        const r = await streamChat({
+          url: this.config.llmUrl,
+          apiKey: this.config.llmApiKey,
+          model: this.config.model,
+          messages: [
+            { role: 'system', content: COMPACTION_SYSTEM_PROMPT },
+            { role: 'user', content: text },
+          ],
+          temperature: 0.2,
+          maxTokens: 800,
+          signal: this.abortCtrl?.signal,
+        });
+        return r.content || '';
+      },
+    });
+
+    if (result.compacted) {
+      this.history = result.history;
+      const after = estimateMessages(this.buildMessages(''));
+      this.emit('compaction', { before: tokens, after, dropped: result.dropped });
+    }
   }
 
   /**
@@ -240,6 +303,17 @@ class Agent extends EventEmitter {
       for (let iteration = 1; iteration <= maxIter; iteration++) {
         if (this.abortCtrl.signal.aborted) { reason = 'aborted'; break; }
 
+        await this.maybeCompact();
+
+        this.lastContextTokens = estimateMessages(this.buildMessages(''));
+        this.emit('context', {
+          tokens: this.lastContextTokens,
+          budget: this.config.maxContextTokens,
+          ratio: this.config.maxContextTokens
+            ? this.lastContextTokens / this.config.maxContextTokens
+            : 0,
+        });
+
         this.emit('iteration', { n: iteration, max: maxIter });
         this.emit('assistant:start');
 
@@ -248,20 +322,14 @@ class Agent extends EventEmitter {
           this.emit('assistant:delta', { delta: piece, text: fullText + piece });
         });
 
+        let nativeCalls = [];
         try {
-          const result = await streamChat({
-            url: this.config.llmUrl,
-            apiKey: this.config.llmApiKey,
-            model: this.config.model,
-            messages: this.buildMessages(userInput),
-            temperature: this.config.temperature,
-            maxTokens: this.config.maxTokens,
-            signal: this.abortCtrl.signal,
-            onDelta: (delta, acc) => {
-              fullText = acc;
-              router.push(delta);
-            },
+          const result = await this._callLLM({
+            messages: this.buildMessages(''),
+            router,
+            onText: (d, acc) => { fullText = acc; },
           });
+          nativeCalls = result.toolCalls || [];
           if (result.content && !fullText) fullText = result.content;
           if (result.usage) this.emit('usage', result.usage);
         } catch (err) {
@@ -273,43 +341,49 @@ class Agent extends EventEmitter {
         const outcome = router.finish();
         const text = outcome.text || '';
 
-        this.emit('assistant:end', {
-          text,
-          hasToolCalls: outcome.toolCalls.length > 0,
-        });
+        // 原生调用优先；没有原生调用时看文本协议是否命中
+        const calls = nativeCalls.length
+          ? nativeCalls.map((c) => ({ name: c.name, arguments: c.arguments, id: c.id }))
+          : outcome.toolCalls.map((c) => ({ name: c.name, arguments: c.arguments }));
 
-        if (!outcome.toolCalls.length) {
+        this.emit('assistant:end', { text, hasToolCalls: calls.length > 0 });
+
+        if (!calls.length) {
           finalText = text;
           this.history.push({ role: 'assistant', content: text });
           break;
         }
 
-        // 有工具调用 → 记录模型这一段（含协议文本），再逐个执行
-        this.history.push({ role: 'assistant', content: outcome.raw });
+        this.history.push({
+          role: 'assistant',
+          content: text,
+          ...(nativeCalls.length ? { toolCalls: nativeCalls } : {}),
+        });
 
-        for (const call of outcome.toolCalls) {
+        for (const call of calls) {
           if (this.abortCtrl.signal.aborted) { reason = 'aborted'; break; }
 
           const id = ++this.toolSeq;
-          this.emit('tool:start', { id, name: call.name, args: call.params });
+          this.emit('tool:start', { id, name: call.name, args: call.arguments });
 
           const started = Date.now();
-          const result = await this.tools.execute(call.name, call.params);
+          const toolResult = await this.tools.execute(call.name, call.arguments);
           const duration = Date.now() - started;
 
           this.emit('tool:end', {
             id,
             name: call.name,
-            ok: result.ok !== false,
+            ok: toolResult.ok !== false,
             duration,
-            result,
-            preview: summarizeResult(result),
+            result: toolResult,
+            preview: summarizeResult(toolResult),
           });
 
           this.history.push({
             role: 'tool',
             toolName: call.name,
-            content: JSON.stringify(result).slice(0, 4000),
+            toolCallId: call.id,
+            content: JSON.stringify(toolResult).slice(0, 4000),
           });
         }
 
@@ -330,6 +404,58 @@ class Agent extends EventEmitter {
       this.emit('done', { reason, text: finalText });
     }
   }
+
+  /**
+   * 调 LLM。原生工具模式失败且判定为"不支持 tools"时，自动降级重试一次。
+   */
+  async _callLLM({ messages, router, onText }) {
+    const tools = this.nativeTools ? this.tools.getToolSchemas() : undefined;
+
+    const attempt = (useTools) => streamChat({
+      url: this.config.llmUrl,
+      apiKey: this.config.llmApiKey,
+      model: this.config.model,
+      messages,
+      tools: useTools ? tools : undefined,
+      temperature: this.config.temperature,
+      maxTokens: this.config.maxTokens,
+      signal: this.abortCtrl.signal,
+      onDelta: (delta, acc) => {
+        onText(delta, acc);
+        router.push(delta);
+      },
+      onRetry: (info) => this.emit('retry', info),
+    });
+
+    try {
+      return await attempt(true);
+    } catch (err) {
+      if (!this.nativeTools) throw err;
+
+      const status = err instanceof LLMError ? err.status : undefined;
+      const msg = String(err.message || '');
+
+      // 只有明确提到 tools/tool_calls/function calling 的 4xx 才视为"不支持原生工具"。
+      // 不能用泛泛的 /tool|function/ —— API key 报错里的 "function access" 会误命中，
+      // 那会导致错误地被降级，掩盖真正的认证问题。
+      const toolRejected = status === 400 || status === 404 || status === 422;
+      const mentionsTools = /\btools?\b|tool_calls|function[_ -]?call/i.test(msg);
+      const unsupported = toolRejected && mentionsTools;
+
+      if (!unsupported) throw err;
+
+      this.nativeTools = false;
+      this.emit('info', { text: '该服务端不支持原生工具调用，已降级为文本协议' });
+
+      // 第一次尝试可能已经往 router 写了一半内容；不重置的话降级重试
+      // 会把两份输出拼在一起。同时回滚这一轮已 emit 的文本。
+      router.reset();
+      if (onText) onText('', '');
+      this.emit('assistant:rewrite', {});
+
+      return attempt(false);
+    }
+  }
 }
 
 /** 给 UI 用的一行结果摘要 */
@@ -342,10 +468,14 @@ function summarizeResult(result) {
   }
   if (Array.isArray(result.items)) return `${result.items.length} 项`;
   if (Array.isArray(result.matches)) return `${result.matches.length} 处匹配`;
-  if (typeof result.content === 'string') {
-    return `${result.content.length} 字符`;
+  if (typeof result.applied === 'number') {
+    return `改动 ${result.applied} 处 (+${result.added} -${result.removed})`;
   }
+  if (typeof result.content === 'string') return `${result.content.length} 字符`;
   return 'ok';
 }
 
-module.exports = { Agent, parseToolCalls, StreamRouter, summarizeResult };
+module.exports = {
+  Agent, parseToolCalls, StreamRouter, summarizeResult,
+  estimateTokens, estimateMessages,
+};

@@ -22,6 +22,8 @@ const { loadPolicy } = require('../security/policy');
 const {
   resolveSafePath, SecurityError, displayPath, isDenied, globToRegex,
 } = require('../security/path');
+const { applyEdits, summarizeDiff } = require('./edit');
+const { TOOL_SCHEMAS } = require('./schemas');
 
 // 命令名只允许这些字符 —— 杜绝 "node; rm -rf /" 这类注入
 const SAFE_COMMAND_RE = /^[A-Za-z0-9._-]+$/;
@@ -39,6 +41,7 @@ class ToolRegistry {
 
   _registerDefaults() {
     this.registerTool('read_file', this._readFile.bind(this));
+    this.registerTool('edit_file', this._editFile.bind(this));
     this.registerTool('write_file', this._writeFile.bind(this));
     this.registerTool('list_dir', this._listDir.bind(this));
     this.registerTool('exec_command', this._execCommand.bind(this));
@@ -48,6 +51,12 @@ class ToolRegistry {
   registerTool(name, fn) { this.tools.set(name, fn); }
   unregisterTool(name) { this.tools.delete(name); }
   listTools() { return Array.from(this.tools.keys()); }
+
+  /** 供原生 function calling 使用的 schema（只包含已注册的工具） */
+  getToolSchemas() {
+    const names = new Set(this.tools.keys());
+    return TOOL_SCHEMAS.filter((s) => names.has(s.function.name));
+  }
 
   async execute(name, params) {
     const fn = this.tools.get(name);
@@ -86,6 +95,54 @@ class ToolRegistry {
       content,
       path: displayPath(abs, this.policy),
       bytes: st.size,
+    };
+  }
+
+  _editFile(params) {
+    const userPath = params.path || params.filePath;
+    if (!userPath) return { ok: false, error: 'path is required' };
+
+    const edits = Array.isArray(params.edits)
+      ? params.edits
+      : (params.search !== undefined
+        ? [{ search: params.search, replace: params.replace }]
+        : null);
+
+    if (!edits) {
+      return { ok: false, error: 'edits 必须是 [{search, replace}] 数组' };
+    }
+
+    const abs = resolveSafePath(userPath, this.policy);
+    const st = fs.statSync(abs);
+    if (st.isDirectory()) return { ok: false, error: '目标是目录，不是文件' };
+    if (st.size > this.policy.maxFileBytes) {
+      return { ok: false, error: `文件过大（${st.size} 字节），请改用更小的目标` };
+    }
+
+    const before = fs.readFileSync(abs, 'utf-8');
+    const result = applyEdits(before, edits);
+
+    if (!result.ok) {
+      return {
+        ok: false,
+        error: result.error,
+        ...(result.details ? { details: result.details } : {}),
+      };
+    }
+
+    if (Buffer.byteLength(result.content, 'utf-8') > this.policy.maxFileBytes) {
+      return { ok: false, error: '编辑后文件超过大小上限' };
+    }
+
+    fs.writeFileSync(abs, result.content, 'utf-8');
+    const diff = summarizeDiff(before, result.content);
+
+    return {
+      ok: true,
+      path: displayPath(abs, this.policy),
+      applied: result.applied,
+      added: diff.added,
+      removed: diff.removed,
     };
   }
 
