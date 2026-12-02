@@ -8,7 +8,8 @@
   },
   "scripts": {
     "start": "node src/core/agent.js",
-    "dev": "node src/core/agent.js"
+    "dev": "node src/core/agent.js",
+    "test:security": "node test-security.js"
   },
   "license": "MIT"
 }

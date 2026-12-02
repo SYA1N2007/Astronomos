@@ -1,6 +1,4 @@
 const readline = require('readline');
-const fs = require('fs');
-const path = require('path');
 
 const config = require('../config/defaults');
 const { MemoryManager } = require('../memory/memory');
@@ -12,72 +10,8 @@ const memory = new MemoryManager(config.memoryDir || './data');
 const tools = new ToolRegistry();
 const conversationHistory = [];
 
-// ---- Tool Registration ----
-tools.registerTool('read_file', async (params) => {
-  const filePath = params.path || params.filePath;
-  if (!filePath) return { ok: false, error: 'path is required' };
-  try {
-    const content = fs.readFileSync(filePath, 'utf-8');
-    return { ok: true, content, path: filePath };
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
-});
-
-tools.registerTool('write_file', async (params) => {
-  const { path: filePath, content } = params;
-  if (!filePath || content === undefined) return { ok: false, error: 'path and content required' };
-  try {
-    const dir = filePath.substring(0, filePath.lastIndexOf('/'));
-    if (dir && !fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(filePath, typeof content === 'string' ? content : JSON.stringify(content, null, 2), 'utf-8');
-    return { ok: true, path: filePath };
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
-});
-
-tools.registerTool('list_dir', async (params) => {
-  const dirPath = params.path || '.';
-  try {
-    const items = fs.readdirSync(dirPath);
-    return { ok: true, items, path: dirPath };
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
-});
-
-tools.registerTool('exec_command', async (params) => {
-  const { command, args, cwd } = params;
-  if (!command) return { ok: false, error: 'command is required' };
-  try {
-    const { execSync } = require('child_process');
-    const fullCmd = command + (args ? ' ' + args.join(' ') : '');
-    const result = execSync(fullCmd, {
-      cwd: cwd || process.cwd(),
-      encoding: 'utf-8',
-      timeout: 30000,
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    return { ok: true, output: result, command: fullCmd };
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
-});
-
-tools.registerTool('search_code', async (params) => {
-  const { dir, pattern, include, exclude } = params;
-  if (!dir || !pattern) return { ok: false, error: 'dir and pattern required' };
-  try {
-    const { execSync } = require('child_process');
-    let cmd = `grep -rn --include="${include || '*.js'}" --exclude="${exclude || ''}" "${pattern}" "${dir}" 2>/dev/null || true`;
-    const result = execSync(cmd, { encoding: 'utf-8' });
-    const matches = result.trim().split('\n').filter(Boolean).slice(0, 50);
-    return { ok: true, matches, pattern, dir };
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
-});
+// 工具统一由 ToolRegistry 提供（含路径沙箱、命令白名单、无 shell 执行）。
+// 不要再在这里 registerTool 同名工具 —— 那会覆盖掉加固实现。
 
 // ---- Agent Loop ----
 

@@ -63,6 +63,29 @@ LLM_URL=http://localhost:11434/v1/chat/completions npm start
 | `LLM_API_KEY` | (empty) | API key if needed |
 | `LLM_MODEL` | `qwen2.5:7b` | Model name to use |
 
+## Security
+
+Tool calls are constrained by the runtime, not by the system prompt:
+
+- File tools are confined to `AGENT_WORKSPACE` (defaults to the current directory). Path traversal, escaping symlinks, `.env` and `.git/**` are rejected.
+- `exec_command` runs without a shell, accepts only allowlisted commands, and requires `args` as an array. Shell metacharacters in `command` are rejected.
+- `search_code` is a pure Node regex search — no shell, no `grep` injection. Symlinks are not followed.
+- File size, command output and search results are capped.
+
+| Env Var | Default | Description |
+|---------|---------|-------------|
+| `AGENT_WORKSPACE` | `process.cwd()` | Root directory the agent may access |
+| `AGENT_ALLOW_OUTSIDE` | `false` | Allow paths outside the workspace |
+| `AGENT_ALLOW_SHELL` | `false` | Allow shell fallback for Windows `.cmd` commands |
+| `AGENT_ALLOW_COMMANDS` | built-in list | Comma-separated command allowlist |
+| `AGENT_BLOCK_COMMANDS` | built-in list | Additional denied commands |
+| `AGENT_DENIED_PATHS` | `.env`, `.git/**` | Extra protected path globs |
+| `AGENT_MAX_FILE_BYTES` | `2097152` | Max file read/write size |
+| `AGENT_MAX_OUTPUT_CHARS` | `20000` | Max command output shown |
+| `AGENT_COMMAND_TIMEOUT` | `30000` | Command timeout in ms |
+
+Run `npm run test:security` to verify the sandbox. Note that allowlisted interpreters (`node`, `python`) can still execute arbitrary code by design — the boundary is the workspace directory and the absence of a shell.
+
 ## Uncensored Mode
 
 This project intentionally operates without content filters. The system prompt instructs the LLM to:
