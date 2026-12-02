@@ -400,8 +400,9 @@ class App {
 
     switch (cmd) {
       case 'help':
-        this._pushInfo('/help  命令列表　/model [名称]  切换模型　/theme [名称]  切换主题　/clear  清屏　/reset  重置上下文　/exit  退出');
+        this._pushInfo('/help  命令列表　/model [名称]  切换模型　/theme [名称]  切换主题　/skill [名称]  技能　/clear  清屏　/reset  重置上下文　/exit  退出');
         this._pushInfo('快捷键：u 撤回　y 复制　m 切换模型');
+        this._pushInfo('插件：.astronomos/tools/ 放工具，.astronomos/skills/ 放技能');
         this._pushInfo(`可用主题：${listThemes().join(' / ')}`);
         break;
 
@@ -437,6 +438,37 @@ class App {
         this.header.model = arg;
         this.state.header.model = arg;
         this._pushInfo(`模型切换为 ${arg}`);
+        this._schedule();
+        break;
+      }
+
+      case 'skill': {
+        const skills = this.agent.listSkills();
+        if (!arg) {
+          if (skills.length === 0) {
+            this._pushInfo('没有可用技能。在 .astronomos/skills/ 下创建目录和 skill.md');
+          } else {
+            this._pushInfo('可用技能：');
+            for (const s of skills) {
+              this._pushInfo(`  ${s.active ? '●' : '○'} ${s.name}${s.description ? ' — ' + s.description : ''}`);
+            }
+            this._pushInfo('用法：/skill <名称> 激活　/skill <名称> off 停用');
+          }
+          break;
+        }
+        if (arg.toLowerCase() === 'off' || arg.toLowerCase() === 'deactivate') {
+          this._pushInfo('用法：/skill <名称> off 停用特定技能');
+          break;
+        }
+        // arg 可能是 "名称 off"
+        const parts = arg.split(/\s+/);
+        const name = parts[0];
+        const off = parts[1] && parts[1].toLowerCase() === 'off';
+        if (off) {
+          this.agent.deactivateSkill(name);
+        } else {
+          this.agent.activateSkill(name);
+        }
         this._schedule();
         break;
       }

@@ -32,6 +32,8 @@ const { estimateMessages, estimateTokens } = require('./tokens');
 const { compactHistory, shouldCompact } = require('./compaction');
 const { COMPACTION_SYSTEM_PROMPT } = require('../prompts/compaction');
 const { buildSystemPrompt } = require('../prompts/system');
+const { loadAll } = require('../plugins/loader');
+const { MCPClient } = require('../plugins/mcp');
 
 // ---------------------------------------------------------------- 文本协议（降级用）
 
@@ -189,6 +191,166 @@ class Agent extends EventEmitter {
     // 原生工具调用是否可用。首次判定不支持后永久降级为文本协议。
     this.nativeTools = this.config.enableNativeTools !== false;
     this.lastContextTokens = 0;
+
+    // 加载本地插件
+    this.skills = [];
+    this.pluginErrors = [];
+    this.mcpClients = [];
+    this._loadPlugins();
+    // MCP is async; fire and forget. Tools register when ready.
+    this._loadMCP().catch((err) => {
+      this.pluginErrors.push(`MCP 加载失败：${err.message}`);
+    });
+  }
+
+  /** 激活一个技能：它的 prompt 会被追加到系统提示词 */
+  activateSkill(name) {
+    const skill = this.skills.find((s) => s.name === name || s.name.toLowerCase() === name.toLowerCase());
+    if (!skill) return false;
+    this.activeSkills.add(skill.name);
+    this.emit('info', { text: `技能已激活：${skill.name}` });
+    return true;
+  }
+
+  /** 停用技能 */
+  deactivateSkill(name) {
+    const skill = this.skills.find((s) => s.name === name || s.name.toLowerCase() === name.toLowerCase());
+    if (!skill) return false;
+    this.activeSkills.delete(skill.name);
+    this.emit('info', { text: `技能已停用：${skill.name}` });
+    return true;
+  }
+
+  /** 列出所有技能 */
+  listSkills() {
+    return this.skills.map((s) => ({
+      name: s.name,
+      description: s.description,
+      active: this.activeSkills.has(s.name),
+    }));
+  }
+
+  /**
+   * Auto-trigger: if the user message matches a skill description,
+   * activate it without requiring /skill command.
+   * Matches on description keywords (lowercased substring match).
+   * Only triggers if the skill is not already active.
+   */
+  _autoTriggerSkills(userInput) {
+    if (!this.skills.length || !userInput) return;
+    const text = userInput.toLowerCase();
+
+    for (const skill of this.skills) {
+      if (this.activeSkills.has(skill.name)) continue;
+      if (!skill.description) continue;
+
+      // Check if any word in the description appears in the user message
+      const descWords = skill.description
+        .toLowerCase()
+        .split(/[\s,]+/)
+        .filter((w) => w.length >= 3); // skip short words
+
+      for (const word of descWords) {
+        if (text.includes(word)) {
+          this.activeSkills.add(skill.name);
+          this.emit('info', { text: `技能自动激活：${skill.name}` });
+          break;
+        }
+      }
+    }
+  }
+
+  /** 扫描 .astronomos/ 目录，注册工具插件、加载技能 */
+  _loadPlugins() {
+    const ws = this.config.workspaceRoot || process.cwd();
+    const result = loadAll(ws);
+
+    // 注册工具插件
+    for (const tool of result.tools) {
+      try {
+        this.tools.registerTool(tool.name, tool.execute);
+        this.emit('info', { text: `插件工具已加载：${tool.name}` });
+      } catch (err) {
+        this.pluginErrors.push(`工具 ${tool.name} 注册失败：${err.message}`);
+      }
+    }
+
+    // 加载技能
+    this.skills = result.skills;
+    this.activeSkills = new Set(); // 当前激活的技能名
+
+    if (result.errors.length) {
+      for (const e of result.errors) {
+        this.pluginErrors.push(`${e.file || e.dir || '插件'}：${e.error}`);
+      }
+    }
+
+    if (result.counts.tools > 0 || result.counts.skills > 0) {
+      this.emit('info', {
+        text: `插件：${result.counts.tools} 个工具，${result.counts.skills} 个技能`,
+      });
+    }
+  }
+
+  /**
+   * Load MCP servers from .astronomos/mcp.json or config.mcpServers.
+   * Connects to each server, registers their tools.
+   * Failures are logged but do not crash the agent.
+   */
+  async _loadMCP() {
+    const ws = this.config.workspaceRoot || process.cwd();
+    const mcpPath = require('path').join(ws, '.astronomos', 'mcp.json');
+
+    let servers = [];
+    // Try config first, then mcp.json file
+    if (this.config.mcpServers && Array.isArray(this.config.mcpServers)) {
+      servers = this.config.mcpServers;
+    } else {
+      try {
+        const raw = require('fs').readFileSync(mcpPath, 'utf-8');
+        servers = JSON.parse(raw);
+        if (!Array.isArray(servers)) servers = [];
+      } catch { /* no mcp.json */ }
+    }
+
+    if (servers.length === 0) return;
+
+    for (const srv of servers) {
+      try {
+        const client = new MCPClient({
+          command: srv.command,
+          args: srv.args || [],
+          env: srv.env,
+          timeoutMs: srv.timeoutMs || 30000,
+        });
+        await client.connect();
+        this.mcpClients.push(client);
+
+        for (const tool of client.tools) {
+          // Bind the client so the wrapper can call it
+          const clientRef = client;
+          const toolName = tool.name;
+          this.tools.registerTool(toolName, async (params) => {
+            return clientRef.callTool(toolName, params);
+          });
+        }
+
+        this.emit('info', {
+          text: `MCP 已连接：${srv.command} (${client.tools.length} 个工具)`,
+        });
+      } catch (err) {
+        this.pluginErrors.push(`MCP ${srv.command}: ${err.message}`);
+        this.emit('info', { text: `MCP 连接失败：${srv.command} — ${err.message}` });
+      }
+    }
+  }
+
+  /** Close all MCP connections. Call on shutdown. */
+  async closeMCP() {
+    for (const client of this.mcpClients) {
+      try { await client.close(); } catch { /* ignore */ }
+    }
+    this.mcpClients = [];
   }
 
   /**
@@ -286,7 +448,19 @@ class Agent extends EventEmitter {
 
   /** 把历史转成 messages 数组；按当前模式选择 tool 消息格式 */
   buildMessages(userInput) {
-    const msgs = [{ role: 'system', content: buildSystemPrompt({ nativeTools: this.nativeTools }) }];
+    // 系统提示词 + 激活技能的追加内容
+    let systemContent = buildSystemPrompt({ nativeTools: this.nativeTools });
+    const activeSkillPrompts = [];
+    for (const name of this.activeSkills) {
+      const skill = this.skills.find((s) => s.name === name);
+      if (skill) {
+        activeSkillPrompts.push(`## Active Skill: ${skill.name}\n${skill.prompt}`);
+      }
+    }
+    if (activeSkillPrompts.length) {
+      systemContent += '\n\n---\n\n' + activeSkillPrompts.join('\n\n---\n\n');
+    }
+    const msgs = [{ role: 'system', content: systemContent }];
     const native = this.nativeTools;
 
     for (const m of this.history) {
@@ -381,6 +555,9 @@ class Agent extends EventEmitter {
     const maxIter = this.config.maxIterations || 20;
     let finalText = '';
     let reason = 'completed';
+
+    // Auto-trigger: if user message matches a skill description, activate it
+    this._autoTriggerSkills(userInput);
 
     this.history.push({ role: 'user', content: userInput });
 
@@ -519,8 +696,33 @@ class Agent extends EventEmitter {
   /**
    * 调 LLM。原生工具模式失败且判定为"不支持 tools"时，自动降级重试一次。
    */
+  /**
+   * Get tool schemas, filtered by active skills' whitelists.
+   * If any active skill declares a tools list, only those tools are available.
+   * Union of all active skills' whitelists is used.
+   */
+  _getFilteredToolSchemas() {
+    if (!this.nativeTools) return undefined;
+
+    const allSchemas = this.tools.getToolSchemas();
+    const activeWithWhitelist = this.skills.filter(
+      (s) => this.activeSkills.has(s.name) && s.tools && s.tools.length > 0
+    );
+
+    if (activeWithWhitelist.length === 0) return allSchemas;
+
+    // Union of all active skills' tool whitelists
+    const allowed = new Set();
+    for (const skill of activeWithWhitelist) {
+      for (const t of skill.tools) allowed.add(t);
+    }
+
+    const filtered = allSchemas.filter((s) => allowed.has(s.function.name));
+    return filtered.length > 0 ? filtered : allSchemas;
+  }
+
   async _callLLM({ messages, router, onText }) {
-    const tools = this.nativeTools ? this.tools.getToolSchemas() : undefined;
+    const tools = this._getFilteredToolSchemas();
 
     const attempt = (useTools) => streamChat({
       url: this.config.llmUrl,
