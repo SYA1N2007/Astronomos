@@ -1,0 +1,251 @@
+'use strict';
+
+/**
+ * 纯布局渲染器。
+ *
+ * 设计要点：render() 是纯函数 —— 输入状态 + 终端尺寸，输出「正好 rows 行」的
+ * 字符串数组，外加真实光标的行列位置。它不碰 stdout、不读 stdin。
+ *
+ * 这样做的两个好处：
+ *   1. 可以脱离终端做快照测试（见 demo.js）
+ *   2. 窗口 resize 只是重新调一次 render，没有增量更新的状态 bug
+ */
+
+const A = require('./ansi');
+const { renderMarkdown } = require('./markdown');
+
+const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const INDENT = '  ';
+const INPUT_MAX_ROWS = 5;
+
+/** 硬折行（按显示宽度切），用于输入框——保证光标位置可精确计算 */
+function hardWrap(text, width) {
+  const w = Math.max(1, width);
+  const out = [];
+  let line = '';
+  let lineW = 0;
+  for (const ch of String(text)) {
+    const cw = A.charWidth(ch.codePointAt(0));
+    if (lineW + cw > w) { out.push(line); line = ''; lineW = 0; }
+    line += ch;
+    lineW += cw;
+  }
+  out.push(line);
+  return out.length ? out : [''];
+}
+
+function shortArgs(params, max = 60) {
+  if (params == null) return '';
+  let s;
+  try {
+    s = typeof params === 'string' ? params : JSON.stringify(params);
+  } catch {
+    s = String(params);
+  }
+  if (s === '{}' || s === '') return '';
+  if (s.length > max) s = s.slice(0, max - 1) + '…';
+  return s;
+}
+
+function formatDuration(ms) {
+  if (ms == null) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+// ---------------------------------------------------------------- 块渲染
+
+function renderBlock(block, t, width, frame) {
+  const out = [];
+  const inner = Math.max(8, width - INDENT.length);
+
+  switch (block.type) {
+    case 'user': {
+      out.push(A.fg(t.user) + A.bold + '▌ ' + 'you' + A.reset);
+      for (const line of renderMarkdown(block.text || '', t, inner)) {
+        for (const w of A.wrapText(A.stripAnsi(line) ? line : ' ', inner)) {
+          out.push(INDENT + w);
+        }
+      }
+      break;
+    }
+
+    case 'assistant': {
+      const label = block.label || 'astronomos';
+      const cursorMark = block.streaming
+        ? ' ' + A.fg(t.accent) + SPINNER[frame % SPINNER.length] + A.reset
+        : '';
+      out.push(A.fg(t.agent) + A.bold + '▌ ' + label + A.reset + cursorMark);
+
+      if (!block.text && block.streaming) {
+        out.push(INDENT + A.fg(t.muted) + A.dim + 'thinking…' + A.reset);
+        break;
+      }
+      const md = renderMarkdown(block.text || '', t, inner);
+      for (const line of md) {
+        // 代码行已带样式，不能再 strip；普通行需要按宽度折
+        if (A.stringWidth(A.stripAnsi(line)) === 0) { out.push(''); continue; }
+        if (A.stripAnsi(line).startsWith('│')) { out.push(INDENT + line); continue; }
+        for (const w of A.wrapText(line, inner)) out.push(INDENT + w);
+      }
+      break;
+    }
+
+    case 'tool': {
+      const isRun = block.status === 'running';
+      const isErr = block.status === 'err';
+      const color = isRun ? t.warn : isErr ? t.err : t.ok;
+      const icon = isRun ? SPINNER[frame % SPINNER.length] : isErr ? '✖' : '✓';
+
+      const left = A.fg(color) + icon + A.reset + ' '
+        + A.fg(t.tool) + block.name + A.reset
+        + (block.argsText ? ' ' + A.fg(t.muted) + A.dim + block.argsText + A.reset : '');
+      const right = A.fg(color)
+        + (isRun ? 'running' : isErr ? 'failed' : formatDuration(block.duration))
+        + A.reset;
+
+      const leftW = A.stringWidth(left);
+      const rightW = A.stringWidth(right);
+      // 末尾留 1 列，避免状态文字贴到终端右边缘
+      const gap = Math.max(1, width - INDENT.length - leftW - rightW - 1);
+      out.push(INDENT + A.truncate(left, width - INDENT.length - rightW - gap - 1)
+        + ' '.repeat(gap) + right + ' ');
+
+      if (block.preview && !isRun) {
+        const p = A.fg(t.muted) + A.dim + '  ' + block.preview + A.reset;
+        out.push(INDENT + A.truncate(p, inner));
+      }
+      break;
+    }
+
+    case 'error': {
+      const text = '✖ ' + (block.text || 'unknown error');
+      for (const w of A.wrapText(text, inner)) {
+        out.push(INDENT + A.fg(t.err) + w + A.reset);
+      }
+      break;
+    }
+
+    case 'info': {
+      for (const w of A.wrapText('· ' + (block.text || ''), inner)) {
+        out.push(INDENT + A.fg(t.muted) + A.dim + w + A.reset);
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- 主渲染
+
+/**
+ * @param {object} state
+ * @param {number} cols
+ * @param {number} rows
+ * @returns {{ lines: string[], cursor: { row: number, col: number } }}
+ */
+function render(state, cols, rows) {
+  const t = state.theme;
+  const width = Math.max(20, cols);
+  const height = Math.max(8, rows);
+  const frame = state.frame || 0;
+
+  // ---- 输入区高度 ----
+  const promptW = 3; // " > "
+  const inputValue = state.input ? state.input.value : '';
+  const inputCursor = state.input ? state.input.cursor : 0;
+  const inputLines = hardWrap(inputValue || ' ', Math.max(1, width - promptW));
+  const inputHeight = Math.min(Math.max(1, inputLines.length), INPUT_MAX_ROWS);
+
+  // ---- 区域划分 ----
+  const statusRow = height;
+  const inputStart = height - inputHeight;      // 1-based
+  const dividerRow = inputStart - 1;
+  const transcriptTop = 3;
+  const transcriptBottom = dividerRow - 1;
+  const transcriptHeight = Math.max(1, transcriptBottom - transcriptTop + 1);
+
+  // ---- 转写区内容 ----
+  const blockLines = [];
+  const blocks = state.blocks || [];
+  for (let i = 0; i < blocks.length; i++) {
+    if (i > 0) blockLines.push('');
+    const rendered = renderBlock(blocks[i], t, width, frame);
+    for (const l of rendered) blockLines.push(l);
+  }
+
+  // 滚动：scroll = 距离底部的行数
+  const maxScroll = Math.max(0, blockLines.length - transcriptHeight);
+  const scroll = Math.min(Math.max(0, state.scroll || 0), maxScroll);
+  const startIdx = Math.max(0, blockLines.length - transcriptHeight - scroll);
+  const visible = blockLines.slice(startIdx, startIdx + transcriptHeight);
+
+  // ---- 组装 ----
+  const lines = [];
+  const bgFill = (str) => A.bg(t.bg) + A.padEnd(str, width) + A.reset;
+
+  // 1) header
+  const h = state.header || {};
+  const leftParts = [A.fg(t.accent) + A.bold + (h.title || 'astronomos') + A.reset];
+  if (h.model) leftParts.push(A.fg(t.muted) + h.model + A.reset);
+  if (h.cwd) leftParts.push(A.fg(t.faint) + h.cwd + A.reset);
+  const leftStr = ' ' + leftParts.join(A.fg(t.faint) + '  ·  ' + A.reset);
+  const rightStr = (h.right || '') + ' ';
+  const gapH = Math.max(1, width - A.stringWidth(leftStr) - A.stringWidth(rightStr));
+  lines.push(A.bg(t.panel) + leftStr + ' '.repeat(gapH) + A.fg(t.muted) + rightStr + A.reset);
+
+  // 2) header 下分割线
+  lines.push(A.fg(t.border) + '─'.repeat(width) + A.reset);
+
+  // 3) 转写区
+  for (let i = 0; i < transcriptHeight; i++) {
+    const l = visible[i];
+    lines.push(l === undefined ? bgFill('') : A.bg(t.bg) + A.padEnd(l, width) + A.reset);
+  }
+
+  // 4) 输入区上分割线
+  lines.push(A.fg(t.border) + '─'.repeat(width) + A.reset);
+
+  // 5) 输入区
+  const cursorRowLocal = (() => {
+    // 计算光标落在第几行、第几列
+    let idx = 0;
+    let row = 0;
+    let col = 0;
+    for (const ch of inputValue.slice(0, inputCursor)) {
+      const cw = A.charWidth(ch.codePointAt(0));
+      if (col + cw > width - promptW) { row++; col = 0; }
+      col += cw;
+      idx++;
+    }
+    return { row, col };
+  })();
+
+  for (let i = 0; i < inputHeight; i++) {
+    const text = inputLines[i] || '';
+    const isFirst = i === 0;
+    const prompt = isFirst ? A.fg(t.accent) + A.bold + ' > ' + A.reset : '   ';
+    const body = A.fg(t.fgStrong) + A.padEnd(text, width - promptW) + A.reset;
+    lines.push(A.bg(t.panel) + prompt + body + A.reset);
+  }
+
+  // 6) 状态栏
+  const st = state.status || {};
+  const sLeft = ' ' + (st.left || '');
+  const sRight = (st.right || '') + ' ';
+  const gapS = Math.max(1, width - A.stringWidth(sLeft) - A.stringWidth(sRight));
+  lines.push(A.bg(t.panel) + A.fg(t.muted) + sLeft + ' '.repeat(gapS) + sRight + A.reset);
+
+  // ---- 光标绝对位置 ----
+  const cursor = {
+    row: inputStart + cursorRowLocal.row,
+    col: promptW + cursorRowLocal.col + 1,
+  };
+
+  return { lines, cursor };
+}
+
+module.exports = { render, hardWrap, SPINNER, formatDuration, shortArgs };
