@@ -132,6 +132,45 @@ function renderBlock(block, t, width, frame) {
       break;
     }
 
+    // 折叠分组标题：下面连续的 step / tool / thinking / shell 归属这个 group
+    case 'toolgroup': {
+      const icon = block.collapsed ? '▶' : '▼';
+      out.push(INDENT + A.fg(t.muted) + icon + A.reset
+        + ' ' + A.fg(t.fgStrong) + `执行工具 ${block.count} 次` + A.reset);
+      break;
+    }
+
+    // 模型的思考正文（有工具调用时的中间输出）
+    case 'thinking': {
+      const first = '✓ 已思考 · ' + String(block.text || '').replace(/\s+/g, ' ');
+      const pad = INDENT + '  ';
+      for (const w of A.wrapText(first, inner - 2)) {
+        out.push(pad + A.fg(t.muted) + A.dim + w + A.reset);
+      }
+      break;
+    }
+
+    // shell 命令单独成一类步骤，显示实际命令串
+    case 'shell': {
+      const isRun = block.status === 'running';
+      const isErr = block.status === 'err';
+      const color = isRun ? t.warn : isErr ? t.err : t.ok;
+      const icon = isRun ? SPINNER[frame % SPINNER.length] : isErr ? '✖' : '✓';
+      const stateLabel = isRun ? '运行中' : isErr ? '失败' : '已运行';
+      const dur = block.duration != null ? ' · ' + formatDuration(block.duration) : '';
+      const first = icon + ' 终端命令 ' + stateLabel + dur + ' · ' + (block.argsText || '');
+      const pad = INDENT + '  ';
+      for (const w of A.wrapText(first, inner - 2)) {
+        out.push(pad + A.fg(color) + (w.startsWith(icon) ? w : '  ' + w) + A.reset);
+      }
+      if (block.preview && !isRun) {
+        for (const w of A.wrapText('    ' + block.preview, inner - 2)) {
+          out.push(pad + A.fg(t.faint) + A.dim + w + A.reset);
+        }
+      }
+      break;
+    }
+
     case 'tool': {
       const isRun = block.status === 'running';
       const isErr = block.status === 'err';
@@ -148,13 +187,14 @@ function renderBlock(block, t, width, frame) {
       const leftW = A.stringWidth(left);
       const rightW = A.stringWidth(right);
       // 末尾留 1 列，避免状态文字贴到终端右边缘
-      const gap = Math.max(1, width - INDENT.length - leftW - rightW - 1);
-      out.push(INDENT + A.truncate(left, width - INDENT.length - rightW - gap - 1)
+      const pad = block.group ? INDENT + '  ' : INDENT;
+      const gap = Math.max(1, width - A.stringWidth(pad) - leftW - rightW - 1);
+      out.push(pad + A.truncate(left, width - A.stringWidth(pad) - rightW - gap - 1)
         + ' '.repeat(gap) + right + ' ');
 
       if (block.preview && !isRun) {
         const p = A.fg(t.muted) + A.dim + '  ' + block.preview + A.reset;
-        out.push(INDENT + A.truncate(p, inner));
+        out.push(pad + A.truncate(p, width - A.stringWidth(pad)));
       }
       break;
     }
@@ -207,9 +247,10 @@ function render(state, cols, rows) {
   const dividerRow = inputStart - 1;
 
   // 输入框上方的浮层：斜杠面板（上）+ 待发送附件行（下，贴近输入框）
-  // 浮层最多占 height - inputHeight - 5 行，否则会把转写区挤成 0 行
+  // 固定开销：header 1 + 标签栏 1 + 分割线 1 + 输入区分割线 1 + 状态栏 1 = 5
+  // 再留 1 行给转写区，所以浮层最多 height - inputHeight - 6 行
   const attachLine = renderAttachments(state.attachments, t, width);
-  const overlayBudget = Math.max(0, height - inputHeight - 5);
+  const overlayBudget = Math.max(0, height - inputHeight - 6);
   const paletteBudget = Math.max(0, overlayBudget - (attachLine ? 1 : 0));
 
   let paletteLines = [];
@@ -227,16 +268,25 @@ function render(state, cols, rows) {
   }
   const overlayLines = paletteLines.concat(attachLine ? [attachLine] : []);
 
-  const transcriptTop = 3;
+  const transcriptTop = 4;
   const transcriptBottom = dividerRow - 1 - overlayLines.length;
   const transcriptHeight = Math.max(1, transcriptBottom - transcriptTop + 1);
 
   // ---- 转写区内容 ----
   const blockLines = [];
   const blocks = state.blocks || [];
+  let skipGroup = null;
   for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b.type === 'toolgroup') {
+      skipGroup = b.collapsed ? b.id : null;
+    } else {
+      // 折叠时跳过属于该组的步骤；遇到非步骤块就退出折叠区
+      if (skipGroup !== null && b.group === skipGroup) continue;
+      if (b.type !== 'tool' && b.type !== 'thinking' && b.type !== 'shell') skipGroup = null;
+    }
     if (i > 0) blockLines.push('');
-    const rendered = renderBlock(blocks[i], t, width, frame);
+    const rendered = renderBlock(b, t, width, frame);
     for (const l of rendered) blockLines.push(l);
   }
 
@@ -260,7 +310,21 @@ function render(state, cols, rows) {
   const gapH = Math.max(1, width - A.stringWidth(leftStr) - A.stringWidth(rightStr));
   lines.push(A.bg(t.panel) + leftStr + ' '.repeat(gapH) + A.fg(t.muted) + rightStr + A.reset);
 
-  // 2) header 下分割线
+  // 2) 会话标签栏（固定一行）
+  const tabs = h.tabs || [];
+  let tabLine = ' ';
+  if (tabs.length) {
+    for (const tab of tabs) {
+      const label = `#${tab.id} ${tab.title}${tab.busy ? ' ⟳' : ''}`;
+      const short = A.stringWidth(label) > 20 ? label.slice(0, 19) + '…' : label;
+      tabLine += tab.active
+        ? A.bg(t.panel) + A.fg(t.accent) + A.bold + ' ' + short + ' ' + A.reset
+        : A.fg(t.muted) + ' ' + short + ' ' + A.reset;
+    }
+  }
+  lines.push(A.bg(t.bg) + A.padEnd(A.truncate(tabLine, width), width) + A.reset);
+
+  // 3) header 下分割线
   lines.push(A.fg(t.border) + '─'.repeat(width) + A.reset);
 
   // 3) 转写区

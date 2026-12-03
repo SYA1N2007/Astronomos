@@ -15,6 +15,8 @@ const A = require('./ansi');
 /** 内置命令。usage 只影响插入输入框的内容。 */
 const COMMANDS = [
   { name: 'access', desc: '权限模式：仅工作区 / 完全访问' },
+  { name: 'shell', desc: 'shell 模式开关：允许管道 / 重定向' },
+  { name: 'steps', desc: '折叠 / 展开工具步骤分组' },
   { name: 'add', desc: '添加文件到上下文', usage: '<路径>' },
   { name: 'files', desc: '查看已添加的附件' },
   { name: 'drop', desc: '清除所有附件' },

@@ -102,11 +102,11 @@ const TOOL_SCHEMAS = [
     type: 'function',
     function: {
       name: 'exec_command',
-      description: 'Run an allowlisted command without a shell. Use this to run tests, builds, or git. Shell syntax (pipes, &&, redirects) is NOT supported; pass the program and its arguments separately.',
+      description: 'Run a command. Default mode uses an allowlist with no shell: pass a program name and args array (shell syntax is NOT supported). When the user has enabled shell mode, command may be a full shell string with pipes and redirects.',
       parameters: {
         type: 'object',
         properties: {
-          command: { type: 'string', description: 'Program name only, e.g. "node", "git", "npm". No spaces, no shell operators.' },
+          command: { type: 'string', description: 'Program name only in default mode, e.g. "node", "git", "npm". In shell mode this may be a full command string such as "git status | head -20".' },
           args: {
             type: 'array',
             items: { type: 'string' },

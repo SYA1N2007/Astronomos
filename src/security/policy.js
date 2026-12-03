@@ -70,6 +70,16 @@ function applyPermissionMode(policy, mode) {
   return policy;
 }
 
+/**
+ * shell 模式是独立于文件权限的第二道开关。
+ * 开启后 exec_command 接受完整 shell 字符串，且 shell 能绕过工作区边界，
+ * 所以调用方必须在 UI 上常驻提示，不能让人忘了自己开的是哪一档。
+ */
+function setShellEnabled(policy, enabled) {
+  policy.allowShell = !!enabled;
+  return policy;
+}
+
 function loadPolicy(overrides = {}) {
   const root = process.env.AGENT_WORKSPACE || process.cwd();
 
@@ -105,6 +115,7 @@ function loadPolicy(overrides = {}) {
 module.exports = {
   loadPolicy,
   applyPermissionMode,
+  setShellEnabled,
   PERMISSION_MODES,
   DEFAULT_ALLOWED_COMMANDS,
   DEFAULT_BLOCKED_COMMANDS,

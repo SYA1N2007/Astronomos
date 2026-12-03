@@ -1,7 +1,10 @@
 'use strict';
 
 /**
- * TUI 主控：把 Agent 事件 → 状态 → layout.render() → stdout。
+ * TUI 主控：Agent 事件 → 会话状态 → layout.render() → stdout。
+ *
+ * 多会话：每个任务一个 Session（独立 Agent / 历史 / abort / 工具策略），
+ * 后台会话的事件照常写进自己的 blocks，切回去就能看到完整过程。
  *
  * 渲染策略：
  *   - 整帧重绘（alt screen 内光标归位 + 一次性写出），避免增量更新的残影
@@ -15,19 +18,20 @@ const { render } = require('./layout');
 const { LineEditor } = require('./input');
 const { resolveTheme, listThemes } = require('./theme');
 const { buildEntries, paletteQuery, filterEntries } = require('./palette');
+const { Session, createSession } = require('../core/session');
 
 const FRAME_MS = 16;
 const SPINNER_MS = 90;
 
 class App {
-  constructor({ agent, theme, header = {} }) {
-    this.agent = agent;
+  constructor({ agent, theme, header = {}, config = {} }) {
     this.theme = resolveTheme(theme);
     this.header = header;
+    this.config = config;
 
     this.state = {
       theme: this.theme,
-      header: { title: 'astronomos', model: header.model, cwd: header.cwd },
+      header: { title: 'astronomos', model: header.model, cwd: header.cwd, tabs: [] },
       blocks: [],
       input: { value: '', cursor: 0 },
       status: { left: '', right: '' },
@@ -40,21 +44,83 @@ class App {
     this.dirty = false;
     this.renderTimer = null;
     this.spinnerTimer = null;
-    this.busy = false;
-    this.currentAssistant = null;
-    this.toolBlocks = new Map();
-    this.startedAt = 0;
-    this.tokenChars = 0;
-    this.msgCount = 0;
-    this.lastUsage = null;
-    this.contextTokens = 0;
-    this.contextBudget = 0;
-    this.contextRatio = 0;
-    this.compactWarned = false;
-    this.lastCompact = null;
+
     this.attachments = [];   // 待发送附件 { path, content, bytes, truncated }
     this.palette = null;     // 斜杠面板 { entries, index }
     this.paletteDismissed = false;
+
+    // 第一个会话沿用 CLI 传进来的 Agent，保留启动参数与恢复的历史
+    const first = new Session({
+      id: agent.sessionId || undefined,
+      agent,
+      baseDir: config.memoryDir || './data',
+    });
+    this.sessions = [first];
+    this.activeId = first.id;
+
+    this._bindAgent(first);
+    this._welcome(first);
+  }
+
+  // ------------------------------------------------------------ 会话访问
+
+  get active() {
+    return this.sessions.find((s) => s.id === this.activeId) || this.sessions[0];
+  }
+
+  get agent() { return this.active.agent; }
+  get busy() { return this.active.busy; }
+  set busy(v) { this.active.busy = v; }
+
+  /** 切到另一个会话。各自的状态都存在 Session 里，不需要搬运。 */
+  _activate(session) {
+    if (!session) return;
+    this.activeId = session.id;
+    this.stickToBottom = session.stickToBottom;
+    this._refreshPalette();
+    this._schedule();
+  }
+
+  _newSession() {
+    const s = createSession(this.config);
+    this.sessions.push(s);
+    this._bindAgent(s);
+    this._welcome(s);
+    s.setTitleFrom('新任务');
+    this._activate(s);
+    this._pushInfo(`已创建 ${s.title}（第 ${s.id} 个会话）`, s);
+    return s;
+  }
+
+  _closeSession(target) {
+    const s = target || this.active;
+    if (this.sessions.length <= 1) {
+      this._pushInfo('至少保留一个会话');
+      return false;
+    }
+    if (s.busy) {
+      s.agent.abort();
+      this._pushInfo(`已中断 ${s.title}，再执行一次 /session close 可关闭`, s);
+      return false;
+    }
+    const idx = this.sessions.indexOf(s);
+    if (idx < 0) return false;
+    this.sessions.splice(idx, 1);
+    try { s.agent.closeMCP?.(); } catch { /* ignore */ }
+    if (this.activeId === s.id) {
+      const next = this.sessions[Math.max(0, idx - 1)];
+      this.activeId = next.id;
+      this.stickToBottom = next.stickToBottom;
+    }
+    this._refreshPalette();
+    this._schedule();
+    return true;
+  }
+
+  _cycleSession(delta) {
+    const idx = this.sessions.findIndex((s) => s.id === this.activeId);
+    const next = this.sessions[(idx + delta + this.sessions.length) % this.sessions.length];
+    this._activate(next);
   }
 
   // ------------------------------------------------------------ 生命周期
@@ -87,9 +153,10 @@ class App {
     this.editor.on('submit', (text) => this._onSubmit(text));
     this.editor.on('redraw', () => this._schedule());
     this.editor.on('exit', () => {
-      if (this.busy) {
-        this.agent.abort();
-        this._pushInfo('已发送中断信号');
+      const s = this.active;
+      if (s.busy) {
+        s.agent.abort();
+        this._pushInfo('已发送中断信号', s);
       } else {
         this._quit();
       }
@@ -97,8 +164,7 @@ class App {
     this.editor.on('interrupt', () => this._schedule());
     this.editor.on('scroll', (delta) => this._scrollBy(delta));
 
-    this._bindAgent();
-    this._welcome();
+    this._refreshPalette();
     this._render();
     this._startSpinner();
   }
@@ -110,6 +176,9 @@ class App {
     try {
       if (process.stdin.isTTY) process.stdin.setRawMode(false);
     } catch { /* ignore */ }
+    for (const s of this.sessions) {
+      try { s.agent.closeMCP?.(); } catch { /* ignore */ }
+    }
   }
 
   _quit() {
@@ -123,193 +192,220 @@ class App {
 
   // ------------------------------------------------------------ Agent 事件
 
-  _bindAgent() {
-    const a = this.agent;
+  _bindAgent(s) {
+    const a = s.agent;
 
     a.on('iteration', ({ n, max }) => {
-      if (n > 1) this._pushInfo(`第 ${n}/${max} 轮`);
+      if (n > 1) this._pushInfo(`第 ${n}/${max} 轮`, s);
     });
 
     a.on('permission', ({ label }) => {
-      this._pushInfo(`权限模式：${label}`);
+      this._pushInfo(`权限模式：${label}`, s);
+    });
+
+    a.on('shellmode', ({ enabled }) => {
+      this._pushInfo(enabled
+        ? 'shell 模式已开启：命令可用管道与重定向，工作区文件边界同时失效'
+        : 'shell 模式已关闭：恢复 argv 模式与工作区边界', s);
     });
 
     a.on('assistant:start', () => {
-      this.busy = true;
-      this.startedAt = Date.now();
-      this.tokenChars = 0;
-      this.currentAssistant = {
+      s.busy = true;
+      s.startedAt = Date.now();
+      s.tokenChars = 0;
+      s.currentAssistant = {
         type: 'assistant',
         text: '',
         streaming: true,
       };
-      this.state.blocks.push(this.currentAssistant);
-      this._stick();
+      s.blocks.push(s.currentAssistant);
+      this._stick(s);
+      this._schedule();
     });
 
     // 原生调用被拒、降级重试时，清掉第一次尝试已经显示了一半的文本
     a.on('assistant:rewrite', () => {
-      if (this.currentAssistant) {
-        this.currentAssistant.text = '';
-      }
-      this.tokenChars = 0;
-      this._stick();
+      if (s.currentAssistant) s.currentAssistant.text = '';
+      s.tokenChars = 0;
+      this._stick(s);
       this._schedule();
     });
 
     a.on('assistant:delta', ({ text }) => {
-      if (!this.currentAssistant) return;
-      this.currentAssistant.text = text;
-      this.tokenChars = text.length;
-      this._stick();
-      this._schedule();
+      if (!s.currentAssistant) return;
+      s.currentAssistant.text = text;
+      s.tokenChars = text.length;
+      this._stick(s);
+      if (s.id === this.activeId) this._schedule();
     });
 
     a.on('assistant:end', ({ text, hasToolCalls, usage }) => {
-      if (this.currentAssistant) {
-        this.currentAssistant.text = text;
-        this.currentAssistant.streaming = false;
-        this.currentAssistant.usage = usage || null;
+      if (s.currentAssistant) {
+        s.currentAssistant.text = text;
+        s.currentAssistant.streaming = false;
+        s.currentAssistant.usage = usage || null;
         // 纯工具调用轮次，正文为空 → 把空气泡删掉
         if (!text.trim() && hasToolCalls) {
-          const idx = this.state.blocks.indexOf(this.currentAssistant);
-          if (idx >= 0) this.state.blocks.splice(idx, 1);
+          const idx = s.blocks.indexOf(s.currentAssistant);
+          if (idx >= 0) s.blocks.splice(idx, 1);
         }
       }
-      this.currentAssistant = null;
+      s.currentAssistant = null;
       this._schedule();
     });
 
+    // 一轮里的多个工具调用收进一个可折叠分组
+    a.on('tools:batch', ({ count }) => {
+      s.currentGroup = `g${s.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      s.blocks.push({
+        type: 'toolgroup',
+        id: s.currentGroup,
+        group: s.currentGroup,
+        count,
+        collapsed: false,
+      });
+      if (s.id === this.activeId) this._schedule();
+    });
+
+    a.on('thinking', ({ text }) => {
+      s.blocks.push({
+        type: 'thinking',
+        group: s.currentGroup,
+        text,
+      });
+      this._stick(s);
+      if (s.id === this.activeId) this._schedule();
+    });
+
     a.on('tool:start', ({ id, name, args }) => {
+      const isShell = name === 'exec_command';
       const block = {
-        type: 'tool',
+        type: isShell ? 'shell' : 'tool',
+        group: s.currentGroup,
         id,
         name,
-        argsText: compactArgs(args),
+        argsText: isShell ? shellCommandText(args) : compactArgs(args),
         status: 'running',
         duration: null,
         preview: '',
       };
-      this.toolBlocks.set(id, block);
-      this.state.blocks.push(block);
-      this._stick();
-      this._schedule();
+      s.toolBlocks.set(id, block);
+      s.blocks.push(block);
+      this._stick(s);
+      if (s.id === this.activeId) this._schedule();
     });
 
     a.on('tool:end', ({ id, ok, duration, preview }) => {
-      const block = this.toolBlocks.get(id);
+      const block = s.toolBlocks.get(id);
       if (block) {
         block.status = ok ? 'ok' : 'err';
         block.duration = duration;
         block.preview = preview || '';
       }
-      this._schedule();
+      if (s.id === this.activeId) this._schedule();
     });
 
     a.on('error', ({ message }) => {
-      this._pushError(message);
+      this._pushError(message, s);
     });
 
     a.on('info', ({ text }) => {
-      this._pushInfo(text);
+      this._pushInfo(text, s);
     });
 
     a.on('usage', (usage) => {
-      this.lastUsage = usage;
+      s.lastUsage = usage;
     });
 
     a.on('context', ({ tokens, budget, ratio }) => {
-      this.contextTokens = tokens;
-      this.contextBudget = budget;
-      this.contextRatio = ratio;
-      // 接近上限时提醒用户，压缩即将发生
-      if (ratio >= 0.75 && !this.compactWarned) {
-        this.compactWarned = true;
-        this._pushInfo(`上下文已用 ${Math.round(ratio * 100)}%，即将自动压缩`);
+      s.contextTokens = tokens;
+      s.contextBudget = budget;
+      s.contextRatio = ratio;
+      if (ratio >= 0.75 && !s.compactWarned) {
+        s.compactWarned = true;
+        this._pushInfo(`上下文已用 ${Math.round(ratio * 100)}%，即将自动压缩`, s);
       }
-      if (ratio < 0.5) this.compactWarned = false;
-      this._schedule();
+      if (ratio < 0.5) s.compactWarned = false;
+      if (s.id === this.activeId) this._schedule();
     });
 
     a.on('compaction', ({ before, after, dropped }) => {
-      this.compactWarned = false;
-      this.lastCompact = `${before}→${after}`;
-      this._pushInfo(`上下文已压缩：${before} → ${after} token，合并 ${dropped} 条消息`);
-      this._schedule();
+      s.compactWarned = false;
+      s.lastCompact = `${before}→${after}`;
+      this._pushInfo(`上下文已压缩：${before} → ${after} token，合并 ${dropped} 条消息`, s);
     });
 
     a.on('retry', ({ attempt, delayMs }) => {
-      this._pushInfo(`请求失败，${delayMs}ms 后第 ${attempt} 次重试`);
+      this._pushInfo(`请求失败，${delayMs}ms 后第 ${attempt} 次重试`, s);
     });
 
     a.on('done', ({ reason }) => {
-      this.busy = false;
-      this.msgCount += 1;
-      if (reason === 'aborted') this._pushInfo('已中断');
-      if (reason === 'max_iterations') this._pushInfo('已达最大迭代次数');
-      this._stick();
+      s.busy = false;
+      s.msgCount += 1;
+      s.currentGroup = null;
+      if (reason === 'aborted') this._pushInfo('已中断', s);
+      if (reason === 'max_iterations') this._pushInfo('已达最大迭代次数', s);
+      this._stick(s);
       this._schedule();
     });
   }
 
   // ------------------------------------------------------------ 状态操作
 
-  _welcome() {
-    this.state.blocks.push({
+  _welcome(s) {
+    s.blocks.push({
       type: 'assistant',
       text: [
         '输入指令开始。Agent 会自己读文件、跑命令、验证结果。',
         '',
-        '`/help` 看命令　`Ctrl+C` 中断　`PgUp/PgDn` 翻历史',
+        '`/help` 看命令　`Tab` 切换会话　`Ctrl+T` 新任务　`Ctrl+C` 中断',
       ].join('\n'),
       streaming: false,
       label: 'astronomos',
     });
   }
 
-  _pushInfo(text) {
-    this.state.blocks.push({ type: 'info', text });
-    this._stick();
-    this._schedule();
+  _pushInfo(text, s = this.active) {
+    s.blocks.push({ type: 'info', text });
+    this._stick(s);
+    if (s.id === this.activeId) this._schedule();
   }
 
-  _pushError(text) {
-    this.state.blocks.push({ type: 'error', text });
-    this._stick();
-    this._schedule();
+  _pushError(text, s = this.active) {
+    s.blocks.push({ type: 'error', text });
+    this._stick(s);
+    if (s.id === this.activeId) this._schedule();
   }
 
-  _stick() {
-    if (this.stickToBottom) this.state.scroll = 0;
+  _stick(s = this.active) {
+    if (s.stickToBottom) s.scroll = 0;
   }
 
   _scrollBy(delta) {
+    const s = this.active;
     const cols = process.stdout.columns || 80;
     const rows = process.stdout.rows || 24;
-    const maxScroll = Math.max(0, this._totalLines() - this._transcriptHeight(rows, cols));
-    this.state.scroll = Math.min(maxScroll, Math.max(0, this.state.scroll - delta));
-    this.stickToBottom = this.state.scroll === 0;
+    const maxScroll = Math.max(0, this._totalLines(s) - this._transcriptHeight(rows, cols));
+    s.scroll = Math.min(maxScroll, Math.max(0, s.scroll - delta));
+    s.stickToBottom = s.scroll === 0;
     this._schedule();
   }
 
   _transcriptHeight(rows, cols) {
     const inputLines = Math.min(5, Math.max(1, Math.ceil(A.stringWidth(this.editor.value || ' ') / Math.max(1, cols - 3))));
-    return Math.max(1, rows - 2 - 1 - inputLines - 1 - 1);
+    // 多一行会话标签栏
+    return Math.max(1, rows - 2 - 1 - 1 - inputLines - 1 - 1);
   }
 
-  _totalLines() {
-    // 粗略估算，仅用于滚动上限
-    return this.state.blocks.reduce((sum, b) => {
-      const text = b.text || b.preview || '';
+  _totalLines(s) {
+    return s.blocks.reduce((sum, b) => {
+      const text = b.text || b.preview || b.argsText || '';
       return sum + 2 + Math.ceil(String(text).length / 60);
     }, 0);
   }
 
-  // ------------------------------------------------------------ 输入处理
-
   // ------------------------------------------------------------ 斜杠面板
 
-  /** 输入变化时重算面板候选。`/` 开头且未打空格才弹。 */
   _refreshPalette() {
     const q = paletteQuery(this.editor.value);
     if (q === null) {
@@ -328,7 +424,6 @@ class App {
     this.state.palette = { entries, index: 0 };
   }
 
-  /** 面板打开时优先吃掉方向键 / Tab / Enter / Esc */
   _handlePaletteKey(key) {
     const p = this.palette;
     if (!p) return false;
@@ -336,7 +431,7 @@ class App {
     if (key.name === 'escape') {
       this.palette = null;
       this.state.palette = null;
-      this.paletteDismissed = true;   // 本次输入内不再自动弹
+      this.paletteDismissed = true;
       this._schedule();
       return true;
     }
@@ -356,7 +451,6 @@ class App {
     return false;
   }
 
-  /** 选中项：命令补全到输入框，技能直接激活 */
   _applyPalette() {
     const p = this.palette;
     if (!p || !p.entries.length) return;
@@ -378,12 +472,24 @@ class App {
     this._schedule();
   }
 
+  // ------------------------------------------------------------ 键盘
+
   _onKey(str, key) {
     if (!key) return;
-    // 面板优先
     if (this.palette && this._handlePaletteKey(key)) return;
 
-    // 不忙且输入为空时，单键快捷操作
+    // Ctrl+T：新任务
+    if (key.ctrl && key.name === 't') {
+      this._newSession();
+      return;
+    }
+
+    // Tab / Shift+Tab：切换会话（输入框为空时）
+    if (key.name === 'tab' && this.editor.value === '') {
+      this._cycleSession(key.shift ? -1 : 1);
+      return;
+    }
+
     if (!this.busy && this.editor.value === '' && str && str.length === 1) {
       if (str === 'u') { this._undoLast(); return; }
       if (str === 'y') { this._copyLast(); return; }
@@ -395,166 +501,214 @@ class App {
         return;
       }
     }
-    // 滚轮 / 方向键交给编辑器，其余也交给它
+
     this.editor.handleKey(str, key);
-    // PgUp/PgDn 已在编辑器里以 'scroll' 事件抛出
     if (key.name === 'pageup' || key.name === 'pagedown') return;
   }
 
-  /** 撤回最后一条助手消息（连同其工具调用） */
   _undoLast() {
-    // 从 blocks 末尾往前找到最后一条 assistant
-    for (let i = this.state.blocks.length - 1; i >= 0; i--) {
-      if (this.state.blocks[i].type === 'assistant' && !this.state.blocks[i].streaming) {
-        const removed = this.state.blocks.splice(i, 1);
-        // 同时移除这条 assistant 前面的 tool 块
-        for (let j = i - 1; j >= 0 && this.state.blocks[j].type === 'tool'; j--) {
-          this.state.blocks.splice(j, 1);
+    const s = this.active;
+    for (let i = s.blocks.length - 1; i >= 0; i--) {
+      if (s.blocks[i].type === 'assistant' && !s.blocks[i].streaming) {
+        const removed = s.blocks.splice(i, 1);
+        for (let j = i - 1; j >= 0 && (s.blocks[j].type === 'tool' || s.blocks[j].type === 'shell'); j--) {
+          s.blocks.splice(j, 1);
         }
-        this._pushInfo(`已撤回：${String(removed[0].text || '').slice(0, 40)}…`);
-        this._schedule();
+        this._pushInfo(`已撤回：${String(removed[0].text || '').slice(0, 40)}…`, s);
         return;
       }
     }
-    this._pushInfo('没有可撤回的消息');
-    this._schedule();
+    this._pushInfo('没有可撤回的消息', s);
   }
 
-  /** 复制最后一条助手消息到剪贴板 */
   _copyLast() {
-    for (let i = this.state.blocks.length - 1; i >= 0; i--) {
-      if (this.state.blocks[i].type === 'assistant' && !this.state.blocks[i].streaming) {
-        const text = this.state.blocks[i].text || '';
-        if (!text) { this._pushInfo('没有可复制的内容'); return; }
+    const s = this.active;
+    for (let i = s.blocks.length - 1; i >= 0; i--) {
+      if (s.blocks[i].type === 'assistant' && !s.blocks[i].streaming) {
+        const text = s.blocks[i].text || '';
+        if (!text) { this._pushInfo('没有可复制的内容', s); return; }
         this._clipboardWrite(text);
-        this._pushInfo('已复制到剪贴板');
-        this._schedule();
+        this._pushInfo('已复制到剪贴板', s);
         return;
       }
     }
-    this._pushInfo('没有可复制的内容');
-    this._schedule();
+    this._pushInfo('没有可复制的内容', s);
   }
 
-  /** 写剪贴板：Windows 用 clip，macOS 用 pbcopy，Linux 用 xclip */
   _clipboardWrite(text) {
     try {
       const { execSync } = require('child_process');
       if (process.platform === 'win32') {
         execSync('clip', { input: text, encoding: 'utf-8' });
       } else if (process.platform === 'darwin') {
-          execSync('pbcopy', { input: text, encoding: 'utf-8' });
-        } else {
-          execSync('xclip -selection clipboard', { input: text, encoding: 'utf-8' });
-        }
+        execSync('pbcopy', { input: text, encoding: 'utf-8' });
+      } else {
+        execSync('xclip -selection clipboard', { input: text, encoding: 'utf-8' });
+      }
     } catch {
       this._pushInfo('剪贴板写入失败');
     }
   }
+
+  // ------------------------------------------------------------ 提交
 
   async _onSubmit(text) {
     if (text.startsWith('/')) {
       this._runCommand(text);
       return;
     }
-    if (this.busy) {
-      this._pushInfo('Agent 正在运行，Ctrl+C 可中断');
+    const s = this.active;
+    if (s.busy) {
+      this._pushInfo('这个会话正在运行；Tab 可切到别的任务', s);
       return;
     }
 
-    // `@路径` 内联附件：解析失败的原样留在文本里，别把用户的话吃掉
-    const inline = this._extractInlineFiles(text);
+    s.setTitleFrom(text);
+    const inline = this._extractInlineFiles(text, s);
     const attachments = this.attachments.concat(inline.files);
     const displayText = inline.text || text;
 
-    this.state.blocks.push({
+    s.blocks.push({
       type: 'user',
       text: displayText,
       attachments: attachments.map((a) => a.path),
     });
-    this.msgCount += 1;
+    s.msgCount += 1;
     this.attachments = [];
     this.state.attachments = [];
     this.state.input = { value: '', cursor: 0 };
-    this._stick();
+    this._stick(s);
     this._schedule();
 
+    // 不 await：让用户输入下一条指令 / 切到别的会话
     try {
-      await this.agent.run(displayText, { attachments });
+      await s.agent.run(displayText, { attachments });
     } catch (err) {
-      this._pushError(err.message);
-      this.busy = false;
+      this._pushError(err.message, s);
+      s.busy = false;
     }
     this._schedule();
   }
 
-  /**
-   * 从文本里抽出 `@path` 形式的附件。
-   * @returns {{text:string, files:Array}}
-   */
-  _extractInlineFiles(text) {
+  _extractInlineFiles(text, s = this.active) {
     const files = [];
     const kept = [];
     for (const token of String(text).split(/(\s+)/)) {
       if (token.length > 1 && token[0] === '@') {
         try {
-          files.push(this.agent.attachFile(token.slice(1)));
+          files.push(s.agent.attachFile(token.slice(1)));
           continue;
         } catch (err) {
-          this._pushInfo(`附件跳过：${token.slice(1)}（${err.message}）`);
+          this._pushInfo(`附件跳过：${token.slice(1)}（${err.message}）`, s);
         }
       }
       kept.push(token);
     }
-    const cleaned = kept.join('').replace(/\s{2,}/g, ' ').trim();
-    return { text: cleaned, files };
+    return { text: kept.join('').replace(/\s{2,}/g, ' ').trim(), files };
   }
+
+  // ------------------------------------------------------------ 命令
 
   _runCommand(raw) {
     const [cmd, ...rest] = raw.trim().slice(1).split(/\s+/);
     const arg = rest.join(' ');
+    const s = this.active;
+    const a = s.agent;
 
     switch (cmd) {
       case 'help':
         this._pushInfo('/help  命令列表　/model [名称]  切换模型　/theme [名称]  切换主题　/clear  清屏　/reset  重置上下文　/exit  退出');
-        this._pushInfo('/access [full|workspace]  权限模式　/add <路径>  添加文件　/files  查看附件　/drop  清空附件');
-        this._pushInfo('/skill [名称]  激活技能　/skill add <目录>  从本地安装　/skill rm <名称>  删除');
-        this._pushInfo('快捷键：u 撤回　y 复制　m 切换模型');
-        this._pushInfo('输入 / 打开面板（搜索命令与技能，↑↓ 选择，Tab 确认）');
-        this._pushInfo('输入 @路径 把文件直接带进这条消息');
+        this._pushInfo('/access [full|workspace]  权限模式　/shell [on|off]  shell 模式');
+        this._pushInfo('/add <路径>  添加文件　/files  查看附件　/drop  清空附件');
+        this._pushInfo('/skill [名称]  激活技能　/skill add <目录>  安装　/skill rm <名称>  删除');
+        this._pushInfo('/session [list|new|<id>|close|rename]  多任务会话　/steps  折叠步骤');
+        this._pushInfo('快捷键：Tab 切换会话　Ctrl+T 新任务　u 撤回　y 复制　m 切换模型');
+        this._pushInfo('输入 / 打开面板（搜索命令与技能）　@路径 附带文件');
         this._pushInfo('插件：.astronomos/tools/ 放工具，.astronomos/skills/ 放技能');
         this._pushInfo(`可用主题：${listThemes().join(' / ')}`);
         break;
 
-      case 'access': {
-        if (!arg) {
-          this.agent.togglePermissionMode();
+      // -------------------------------------------------- 会话
+      case 'session': {
+        const parts = arg.split(/\s+/).filter(Boolean);
+        const sub = (parts[0] || 'list').toLowerCase();
+
+        if (sub === 'new') {
+          this._newSession();
           break;
         }
-        const want = /^(full|all|完全访问|完全)$/i.test(arg) ? 'full'
-          : /^(workspace|ws|仅工作区|工作区)$/i.test(arg) ? 'workspace'
-            : null;
-        if (!want) {
-          this._pushInfo('用法：/access [full|workspace]　不带参数则切换');
+        if (sub === 'close') {
+          const id = parts[1] ? Number(parts[1]) : s.id;
+          const target = this.sessions.find((x) => x.id === id);
+          if (!target) { this._pushInfo(`没有这个会话：${parts[1]}`); break; }
+          if (!this._closeSession(target)) break;
+          this._pushInfo(`已关闭会话 ${id}`);
           break;
         }
-        this.agent.setPermissionMode(want);
+        if (sub === 'rename') {
+          const title = parts.slice(1).join(' ');
+          if (!title) { this._pushInfo('用法：/session rename <标题>'); break; }
+          s.title = title;
+          this._pushInfo(`会话重命名为：${title}`);
+          break;
+        }
+        if (/^\d+$/.test(sub)) {
+          const target = this.sessions.find((x) => x.id === Number(sub));
+          if (!target) { this._pushInfo(`没有这个会话：${sub}`); break; }
+          this._activate(target);
+          break;
+        }
+        this._pushInfo(`会话（${this.sessions.length}）：`);
+        for (const x of this.sessions) {
+          const mark = x.id === this.activeId ? '●' : '○';
+          const state = x.busy ? '运行中' : '空闲';
+          this._pushInfo(`  ${mark} #${x.id} ${x.title}　${state}　${x.msgCount} 轮`);
+        }
+        this._pushInfo('用法：/session new　/session <id>　/session close [id]　/session rename <标题>');
         break;
       }
 
+      // -------------------------------------------------- 步骤折叠
+      case 'steps': {
+        const groups = s.blocks.filter((b) => b.type === 'toolgroup');
+        if (!groups.length) { this._pushInfo('当前会话没有可折叠的步骤组'); break; }
+        const collapse = !groups.every((g) => g.collapsed);
+        for (const g of groups) g.collapsed = collapse;
+        this._pushInfo(collapse ? '步骤已折叠，/steps 展开' : '步骤已展开');
+        break;
+      }
+
+      // -------------------------------------------------- 权限 / shell
+      case 'access': {
+        if (!arg) { a.togglePermissionMode(); break; }
+        const want = /^(full|all|完全访问|完全)$/i.test(arg) ? 'full'
+          : /^(workspace|ws|仅工作区|工作区)$/i.test(arg) ? 'workspace'
+            : null;
+        if (!want) { this._pushInfo('用法：/access [full|workspace]　不带参数则切换'); break; }
+        a.setPermissionMode(want);
+        break;
+      }
+
+      case 'shell': {
+        if (!arg) { a.toggleShellMode(); break; }
+        const v = arg.toLowerCase();
+        if (/^(on|1|true|开启)$/.test(v)) a.setShellMode(true);
+        else if (/^(off|0|false|关闭)$/.test(v)) a.setShellMode(false);
+        else this._pushInfo('用法：/shell [on|off]　不带参数则切换');
+        break;
+      }
+
+      // -------------------------------------------------- 附件
       case 'add': {
-        if (!arg) {
-          this._pushInfo('用法：/add <路径> [更多路径]　也可直接在消息里写 @路径');
-          break;
-        }
+        if (!arg) { this._pushInfo('用法：/add <路径> [更多路径]　也可直接在消息里写 @路径'); break; }
         let added = 0;
         for (const p of arg.split(/\s+/).filter(Boolean)) {
           try {
-            const a = this.agent.attachFile(p);
-            this.attachments.push(a);
+            const f = a.attachFile(p);
+            this.attachments.push(f);
             added += 1;
-            const kb = (a.bytes / 1024).toFixed(1);
-            this._pushInfo(`已添加 ${a.path}（${kb} KB${a.truncated ? '，已截断' : ''}）`);
+            const kb = (f.bytes / 1024).toFixed(1);
+            this._pushInfo(`已添加 ${f.path}（${kb} KB${f.truncated ? '，已截断' : ''}）`);
           } catch (err) {
             this._pushInfo(`添加失败 ${p}：${err.message}`);
           }
@@ -569,9 +723,9 @@ class App {
           break;
         }
         this._pushInfo(`待发送附件（${this.attachments.length}）：`);
-        for (const a of this.attachments) {
-          const kb = (a.bytes / 1024).toFixed(1);
-          this._pushInfo(`  ${a.path}　${kb} KB${a.truncated ? '　已截断' : ''}`);
+        for (const f of this.attachments) {
+          const kb = (f.bytes / 1024).toFixed(1);
+          this._pushInfo(`  ${f.path}　${kb} KB${f.truncated ? '　已截断' : ''}`);
         }
         break;
       }
@@ -582,6 +736,7 @@ class App {
         this._pushInfo('附件已清空');
         break;
 
+      // -------------------------------------------------- 其他
       case 'theme': {
         if (!arg) {
           this._pushInfo(`当前主题：${this.theme.name}；可用：${listThemes().join(' / ')}`);
@@ -595,87 +750,64 @@ class App {
       }
 
       case 'clear':
-        this.state.blocks.length = 0;
-        this.state.scroll = 0;
-        this.stickToBottom = true;
+        s.blocks.length = 0;
+        s.scroll = 0;
+        s.stickToBottom = true;
         break;
 
       case 'reset':
-        this.agent.reset();
+        a.reset();
+        s.blocks.length = 0;
+        this._welcome(s);
         this._pushInfo('上下文已重置');
         break;
 
       case 'model': {
-        if (!arg) {
-          this._pushInfo(`当前模型：${this.header.model || '未设置'}`);
-          this._pushInfo('用法：/model <模型名>');
-          break;
-        }
+        if (!arg) { this._pushInfo(`当前模型：${this.header.model || '未设置'}`); this._pushInfo('用法：/model <模型名>'); break; }
         this.header.model = arg;
         this.state.header.model = arg;
-        this._pushInfo(`模型切换为 ${arg}`);
-        this._schedule();
+        this._pushInfo(`模型切换为 ${arg}（只影响界面显示）`);
         break;
       }
 
       case 'skill': {
-        const skills = this.agent.listSkills();
+        const skills = a.listSkills();
         if (!arg) {
-          if (skills.length === 0) {
+          if (!skills.length) {
             this._pushInfo('没有可用技能。在 .astronomos/skills/ 下创建目录和 skill.md');
           } else {
             this._pushInfo('可用技能：');
-            for (const s of skills) {
-              const tools = s.tools && s.tools.length ? `　[${s.tools.join(', ')}]` : '';
-              this._pushInfo(`  ${s.active ? '●' : '○'} ${s.name}${s.description ? ' — ' + s.description : ''}${tools}`);
+            for (const sk of skills) {
+              const tools = sk.tools && sk.tools.length ? `　[${sk.tools.join(', ')}]` : '';
+              this._pushInfo(`  ${sk.active ? '●' : '○'} ${sk.name}${sk.description ? ' — ' + sk.description : ''}${tools}`);
             }
           }
           this._pushInfo('用法：/skill <名称> 激活　/skill <名称> off 停用');
           this._pushInfo('　　　/skill add <目录> 从本地安装　/skill rm <名称> 删除');
-          this._pushInfo('提示：输入 / 打开面板，可直接搜索并选中技能');
           break;
         }
-
         const parts = arg.split(/\s+/);
         const sub = parts[0].toLowerCase();
-
         if (sub === 'add') {
           const src = parts.slice(1).join(' ');
           if (!src) { this._pushInfo('用法：/skill add <含 skill.md 的目录>'); break; }
-          try {
-            this.agent.installSkill(src);
-            this._refreshPalette();
-          } catch (err) {
-            this._pushInfo(`安装失败：${err.message}`);
-          }
+          try { a.installSkill(src); this._refreshPalette(); }
+          catch (err) { this._pushInfo(`安装失败：${err.message}`); }
           break;
         }
-
         if (sub === 'rm' || sub === 'remove') {
-          const name = parts[1];
-          if (!name) { this._pushInfo('用法：/skill rm <名称>'); break; }
-          try {
-            this.agent.removeSkill(name);
-            this._refreshPalette();
-          } catch (err) {
-            this._pushInfo(`删除失败：${err.message}`);
-          }
+          if (!parts[1]) { this._pushInfo('用法：/skill rm <名称>'); break; }
+          try { a.removeSkill(parts[1]); this._refreshPalette(); }
+          catch (err) { this._pushInfo(`删除失败：${err.message}`); }
           break;
         }
-
         if (sub === 'off' || sub === 'deactivate') {
           this._pushInfo('用法：/skill <名称> off 停用特定技能');
           break;
         }
-
-        const name = parts[0];
         const off = parts[1] && parts[1].toLowerCase() === 'off';
-        if (off) {
-          this.agent.deactivateSkill(name);
-        } else {
-          this.agent.activateSkill(name);
-        }
-        this._schedule();
+        if (off) a.deactivateSkill(parts[0]);
+        else a.activateSkill(parts[0]);
         break;
       }
 
@@ -693,74 +825,49 @@ class App {
   // ------------------------------------------------------------ 渲染
 
   _schedule() {
-    this.dirty = true;
     if (this.renderTimer) return;
     this.renderTimer = setTimeout(() => {
       this.renderTimer = null;
-      if (this.dirty) {
-        this.dirty = false;
-        this._render();
-      }
+      this._render();
     }, FRAME_MS);
   }
 
   _startSpinner() {
+    if (this.spinnerTimer) return;
     this.spinnerTimer = setInterval(() => {
-      if (!this.busy) return;
-      this.state.frame = (this.state.frame + 1) % 1000;
-      this._render();
+      this.state.frame = (this.state.frame || 0) + 1;
+      const anyBusy = this.sessions.some((s) => s.busy);
+      if (anyBusy || this.palette) this._schedule();
     }, SPINNER_MS);
-    if (this.spinnerTimer.unref) this.spinnerTimer.unref();
-  }
-
-  _statusText() {
-    const t = this.theme;
-    const parts = [];
-    const model = this.header.model || 'llm';
-    parts.push(A.fg(t.muted) + model + A.reset);
-    parts.push(A.fg(t.faint) + A.dim + '[m 切换]' + A.reset);
-
-    // 权限模式：完全访问用警示色，别让人忘了自己开的是哪一档
-    const mode = this.agent.getPermissionMode ? this.agent.getPermissionMode() : 'workspace';
-    if (mode === 'full') {
-      parts.push(A.fg(t.warn) + A.bold + '⚠ 完全访问' + A.reset);
-    } else {
-      parts.push(A.fg(t.faint) + A.dim + '🔒 仅工作区' + A.reset);
-    }
-
-    if (this.busy) {
-      const secs = ((Date.now() - this.startedAt) / 1000).toFixed(1);
-      parts.push(`${secs}s`);
-    }
-    if (this.contextTokens && this.contextBudget) {
-      const pct = Math.round((this.contextTokens / this.contextBudget) * 100);
-      const color = this.contextRatio >= 0.75 ? t.warn : t.muted;
-      parts.push(A.fg(color) + `ctx ${pct}%` + A.reset);
-    }
-    if (this.lastCompact) {
-      parts.push(A.fg(t.faint) + A.dim + `压缩 ${this.lastCompact}` + A.reset);
-    }
-    if (this.attachments.length) {
-      parts.push(A.fg(t.accent) + `附件 ${this.attachments.length}` + A.reset);
-    }
-    return parts.join('  ·  ');
+    this.spinnerTimer.unref?.();
   }
 
   _render() {
     const cols = process.stdout.columns || 80;
     const rows = process.stdout.rows || 24;
+    const s = this.active;
 
     this.state.header.model = this.header.model;
     this.state.header.cwd = this.header.cwd;
     this.state.header.right = this.theme.name;
+    this.state.header.tabs = this.sessions.map((x) => ({
+      id: x.id,
+      title: x.title,
+      active: x.id === this.activeId,
+      busy: x.busy,
+    }));
+
+    this.state.blocks = s.blocks;
+    this.state.scroll = s.scroll;
+    this.state.theme = this.theme;
     this.state.attachments = this.attachments;
     this.state.palette = this.palette
       ? { entries: this.palette.entries, index: this.palette.index }
       : null;
 
     this.state.status = {
-      left: this._statusText(),
-      right: this.busy ? 'Ctrl+C 中断' : 'Enter 发送 · /help',
+      left: this._statusText(s),
+      right: this.busy ? 'Ctrl+C 中断 · Tab 切换' : 'Enter 发送 · /help · Tab 切换',
     };
 
     const { lines, cursor } = render(this.state, cols, rows);
@@ -774,6 +881,57 @@ class App {
       process.stdout.write(A.screen.hideCursor);
     }
   }
+
+  _statusText(s = this.active) {
+    const t = this.theme;
+    const parts = [];
+    const model = this.header.model || 'llm';
+    parts.push(A.fg(t.muted) + model + A.reset);
+    parts.push(A.fg(t.faint) + A.dim + '[m 切换]' + A.reset);
+
+    const mode = s.agent.getPermissionMode ? s.agent.getPermissionMode() : 'workspace';
+    if (mode === 'full') {
+      parts.push(A.fg(t.warn) + A.bold + '⚠ 完全访问' + A.reset);
+    } else {
+      parts.push(A.fg(t.faint) + A.dim + '🔒 仅工作区' + A.reset);
+    }
+
+    if (s.agent.getShellMode && s.agent.getShellMode()) {
+      parts.push(A.fg(t.err) + A.bold + '⚠ shell' + A.reset);
+    }
+
+    if (s.busy) {
+      const secs = ((Date.now() - s.startedAt) / 1000).toFixed(1);
+      parts.push(`${secs}s`);
+    }
+    if (s.contextTokens && s.contextBudget) {
+      const pct = Math.round((s.contextTokens / s.contextBudget) * 100);
+      const color = s.contextRatio >= 0.75 ? t.warn : t.muted;
+      parts.push(A.fg(color) + `ctx ${pct}%` + A.reset);
+    }
+    if (s.lastCompact) {
+      parts.push(A.fg(t.faint) + A.dim + `压缩 ${s.lastCompact}` + A.reset);
+    }
+    if (this.attachments.length) {
+      parts.push(A.fg(t.accent) + `附件 ${this.attachments.length}` + A.reset);
+    }
+    // 后台还在跑的任务数，提醒用户别关掉
+    const others = this.sessions.filter((x) => x.busy && x.id !== s.id).length;
+    if (others) {
+      parts.push(A.fg(t.accent) + `后台 ${others}` + A.reset);
+    }
+    return parts.join('  ·  ');
+  }
+}
+
+/** 把 exec_command 的参数拼成一行可读的命令串 */
+function shellCommandText(params) {
+  if (!params || typeof params !== 'object') return String(params || '').slice(0, 120);
+  const command = String(params.command || '');
+  const rest = Array.isArray(params.args) ? params.args : [];
+  if (!rest.length) return command;
+  const quoted = rest.map((x) => (/[\s|&;<>]/.test(String(x)) ? JSON.stringify(String(x)) : String(x)));
+  return (command + ' ' + quoted.join(' ')).slice(0, 120);
 }
 
 /** 参数压缩成一行，方便展示 */

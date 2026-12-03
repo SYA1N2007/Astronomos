@@ -1,6 +1,6 @@
 {
   "name": "personal-agent",
-  "version": "1.2.3",
+  "version": "1.3.0",
   "description": "Open-source autonomous AI agent — uncensored, personal, CLI-based",
   "main": "src/cli.js",
   "bin": {
@@ -16,6 +16,8 @@
     "test:v121": "node test-v121.js",
     "test:v122": "node test-v122.js",
     "test:v123": "node test-v123.js",
+    "test:v124": "node test-v124.js",
+    "test:v125": "node test-v125.js",
     "test:plugins": "node test-plugins.js",
     "test:mcp": "node test-mcp.js",
     "test:security": "node test-security.js",

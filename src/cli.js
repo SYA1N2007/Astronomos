@@ -32,6 +32,8 @@ function parseArgs(argv) {
     else if (a === '--key') out.key = argv[++i];
     else if (a === '--access') out.access = argv[++i];
     else if (a === '--full-access') out.access = 'full';
+    else if (a === '--shell') out.shell = true;
+    else if (a === '--no-shell') out.shell = false;
     else if (a === '--workspace' || a === '-C') out.workspace = argv[++i];
     else if (a.startsWith('--theme=')) out.theme = a.slice(8);
     else if (a.startsWith('--model=')) out.model = a.slice(8);
@@ -57,6 +59,8 @@ astronomos — 终端 Agent
   -C, --workspace <目录> 工作区根目录（默认当前目录）
       --access <模式>   权限：workspace（仅工作区）/ full（完全访问）
       --full-access     等价于 --access full
+      --shell           开启 shell 模式（可用管道/重定向，风险高）
+      --no-shell        关闭 shell 模式（默认）
       --plain           强制使用非交互模式
       --no-color        禁用颜色
   -h, --help            显示帮助
@@ -109,6 +113,10 @@ function main() {
     agent.setPermissionMode(want);
   }
 
+  // --shell 显式开启 shell 模式；--no-shell 显式关闭。
+  // 不传时沿用 AGENT_ALLOW_SHELL 的默认值（关闭）。
+  if (args.shell !== undefined) agent.setShellMode(args.shell);
+
   // 恢复上次对话。--fresh 可跳过。
   if (!args.fresh) {
     const { restored, dropped } = agent.restoreSession();
@@ -124,6 +132,7 @@ function main() {
   const uiOptions = {
     agent,
     theme,
+    config: cfg,
     model: cfg.model,
     header: {
       title: cfg.ui.title,

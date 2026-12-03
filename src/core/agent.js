@@ -14,10 +14,14 @@
  *   'assistant:start' {}
  *   'assistant:delta' { delta, text }
  *   'assistant:end'   { text, hasToolCalls }
- *   'tool:start'      { id, name, args }
- *   'tool:end'        { id, name, ok, duration, result, preview }
+ *   'tool:start'      { id, index, name, args }
+ *   'tool:end'        { id, index, name, ok, duration, result, preview }
+ *   'thinking'        { text }
+ *   'tools:batch'     { count, ids }
  *   'compaction'      { before, after, dropped }
  *   'context'         { tokens, budget, ratio }
+ *   'permission'      { mode, label }
+ *   'shellmode'       { enabled }
  *   'retry'           { attempt, delayMs, error }
  *   'error'           { message }
  *   'done'            { reason }
@@ -34,7 +38,7 @@ const { COMPACTION_SYSTEM_PROMPT } = require('../prompts/compaction');
 const { buildSystemPrompt } = require('../prompts/system');
 const { loadAll, parseFrontmatter } = require('../plugins/loader');
 const { MCPClient } = require('../plugins/mcp');
-const { applyPermissionMode, loadPolicy, PERMISSION_MODES } = require('../security/policy');
+const { applyPermissionMode, setShellEnabled, loadPolicy, PERMISSION_MODES } = require('../security/policy');
 const { resolveSafePath, displayPath } = require('../security/path');
 const fs = require('fs');
 const path = require('path');
@@ -547,6 +551,23 @@ class Agent extends EventEmitter {
     return this.setPermissionMode(this.getPermissionMode() === 'full' ? 'workspace' : 'full');
   }
 
+  // ---------------------------------------------------------- shell 模式
+  // 独立于文件权限：shell 能自己 cd / 用绝对路径，开启后等于同时放开文件边界。
+
+  getShellMode() {
+    return !!this.tools.policy.allowShell;
+  }
+
+  setShellMode(enabled) {
+    setShellEnabled(this.tools.policy, enabled);
+    this.emit('shellmode', { enabled: this.getShellMode() });
+    return this.getShellMode();
+  }
+
+  toggleShellMode() {
+    return this.setShellMode(!this.getShellMode());
+  }
+
   // ---------------------------------------------------------- 附件
 
   /**
@@ -746,7 +767,9 @@ class Agent extends EventEmitter {
         }
 
         const outcome = router.finish();
-        const text = outcome.text || '';
+        // 非流式 provider 只给 content，不经过 router；这里兜住，
+        // 否则「思考」步骤会空，正文也会丢。
+        const text = outcome.text || fullText || '';
 
         // 原生调用优先；没有原生调用时看文本协议是否命中
         const calls = nativeCalls.length
@@ -771,31 +794,56 @@ class Agent extends EventEmitter {
           ...(nativeCalls.length ? { toolCalls: nativeCalls } : {}),
         });
 
-        for (const call of calls) {
-          if (this.abortCtrl.signal.aborted) { reason = 'aborted'; break; }
+        if (calls.length && this.abortCtrl.signal.aborted) {
+          reason = 'aborted';
+          break;
+        }
 
-          const id = ++this.toolSeq;
-          this.emit('tool:start', { id, name: call.name, args: call.arguments });
+        if (calls.length) {
+          // 同一轮里的工具调用互不依赖时并发执行。spawnAsync 让 shell
+          // 命令也不再阻塞事件循环，所以这里是真并行。
+          const ids = calls.map(() => ++this.toolSeq);
+          const signal = this.abortCtrl.signal;
 
-          const started = Date.now();
-          const toolResult = await this.tools.execute(call.name, call.arguments);
-          const duration = Date.now() - started;
+          // 模型的正文就是「思考」步骤，先展示再展示工具
+          if (text.trim()) this.emit('thinking', { text });
+          this.emit('tools:batch', { count: calls.length, ids });
 
-          this.emit('tool:end', {
-            id,
-            name: call.name,
-            ok: toolResult.ok !== false,
-            duration,
-            result: toolResult,
-            preview: summarizeResult(toolResult),
-          });
+          const outcomes = await Promise.all(calls.map(async (call, i) => {
+            const id = ids[i];
+            this.emit('tool:start', { id, name: call.name, args: call.arguments, index: i });
 
-          this.history.push({
-            role: 'tool',
-            toolName: call.name,
-            toolCallId: call.id,
-            content: JSON.stringify(toolResult).slice(0, 4000),
-          });
+            const started = Date.now();
+            const toolResult = await this.tools.execute(
+              call.name,
+              call.arguments,
+              { signal },
+            );
+            const duration = Date.now() - started;
+
+            this.emit('tool:end', {
+              id,
+              index: i,
+              name: call.name,
+              ok: toolResult.ok !== false,
+              duration,
+              result: toolResult,
+              preview: summarizeResult(toolResult),
+            });
+
+            return { call, toolResult };
+          }));
+
+          // 原生 API 要求 tool 结果紧跟对应的 assistant(tool_calls)，
+          // 顺序必须和调用一致，不能按完成先后写。
+          for (const { call, toolResult } of outcomes) {
+            this.history.push({
+              role: 'tool',
+              toolName: call.name,
+              toolCallId: call.id,
+              content: JSON.stringify(toolResult).slice(0, 4000),
+            });
+          }
         }
 
         if (iteration === maxIter) {

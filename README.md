@@ -102,7 +102,7 @@ New env vars:
 | `AGENT_COMPACT_THRESHOLD` | `0.75` | Trigger compaction at this fraction of the budget |
 | `AGENT_COMPACT_KEEP` | `6` | Recent messages kept verbatim after compaction |
 
-Test suites: `npm test`, `npm run test:v12`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`, `npm run test:v121`, `npm run test:v122`, `npm run test:v123`, `npm run test:plugins`, `npm run test:mcp`.
+Test suites: `npm test`, `npm run test:v12`, `npm run test:v121`, `npm run test:v122`, `npm run test:v123`, `npm run test:v124`, `npm run test:v125`, `npm run test:plugins`, `npm run test:mcp`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`.
 
 ## Permissions, Attachments & Command Palette
 
@@ -123,7 +123,34 @@ astronomos -C /path/to/project
 
 Inside the session: `/access` toggles, `/access full` / `/access workspace` sets it explicitly. The status bar always shows which mode is active — `⚠ 完全访问` in warning color, `🔒 仅工作区` otherwise.
 
-Full access only widens **file** reach. Shell execution stays governed by the separate `AGENT_ALLOW_SHELL` switch.
+Full access only widens **file** reach. Shell execution is a separate switch described below.
+
+### Shell mode (opt-in, high risk)
+
+```bash
+astronomos --shell            # start with shell enabled
+astronomos --no-shell         # force it off (default)
+AGENT_ALLOW_SHELL=1 npm start # environment variable
+/shell                        # toggle inside the session
+/shell on  / /shell off       # set explicitly
+```
+
+By default `exec_command` runs an allowlisted program via an argv array with `shell: false` — pipes, `&&`, redirects and shell metacharacters do nothing. With shell mode on, `command` becomes a real shell string:
+
+```
+git status | head -20
+npm test && npm run build
+```
+
+**What still applies in shell mode:**
+
+- The blocked-command list (`rm`, `del`, `cmd`, `powershell`, `bash`, `reg`, …) is checked at every command position
+- Command substitution (`$(...)`, backticks), process substitution (`<(` / `>(`) and heredocs are rejected — they defeat static checking
+- `cwd` still goes through the path sandbox
+- Timeout and output caps are unchanged
+- Status bar shows `⚠ shell` in error color; enabling prints an explicit warning
+
+**What no longer applies:** the command allowlist, and effectively the workspace file boundary too — a shell can `cd ..` or use absolute paths. Only enable it when that is what you want. It is deliberately independent of the `full` file-permission mode.
 
 ### Attachments
 
@@ -162,6 +189,50 @@ Selecting a command completes it into the input (`/model `). Selecting a skill a
 - On startup the agent restores the previous conversation from `data/conversation.json`, dropping any orphaned tool messages that would make a native API request fail. Use `--fresh` to skip, `/reset` to clear.
 - Ctrl+C now reports `aborted` instead of `error`, and rolls back a user message that produced no reply so it does not pollute the next turn.
 - Retries have a total time budget (90s by default) so a flaky endpoint cannot hang the session for minutes.
+
+## Parallel Tasks & Visible Steps
+
+### Several tasks at once
+
+Every task is a `Session` with its own `Agent`, conversation history, abort controller, tool policy (permission mode and shell mode) and UI buffer. They run concurrently; background events go to their own buffer and do not leak into the session you are looking at.
+
+```
+Ctrl+T              new task
+Tab / Shift+Tab     next / previous task
+/session            list tasks
+/session new        same as Ctrl+T
+/session <id>       switch
+/session close [id] close (aborts first if running)
+/session rename <x> rename
+```
+
+The tab bar under the header shows every task with `#id`, title and a `⟳` marker while running. The status bar shows `后台 N` when other tasks are still working.
+
+Each session persists to its own `data/sessions/<id>/conversation.json`, so concurrent writes cannot clobber each other. **Only the first session is restored at startup** — sessions created during a run are ephemeral.
+
+One consequence: parallel tasks share the filesystem. If two tasks write the same file, you get a race. Give them separate directories.
+
+### Tools run in parallel within a task
+
+When the model emits several tool calls in one turn, they execute concurrently via `Promise.all`. `exec_command` uses async `spawn` rather than `spawnSync`, so shell commands do not block the event loop and are genuinely parallel. Ctrl+C aborts all of them — child processes receive the abort signal.
+
+Tool results are still written back to history **in the original call order**, because native APIs require each `tool` message to follow its originating `assistant(tool_calls)`.
+
+### What you see while it works
+
+Steps are rendered under a collapsible group header:
+
+```
+  ▼ 执行工具 3 次
+    ✓ 已思考 · Wait — the newest run dir is odd, let me check the logs.
+    ✓ 终端命令 已运行 · 120ms · cd ~/logs && grep -nE "403" main.log
+    ✓ read_file main.log                                          8ms
+```
+
+- `已思考` — the model's text from a turn that also called tools
+- `终端命令` — the exact shell/command string, with status and duration
+- tool rows — name, arguments, status and duration
+- `/session` groups can be collapsed (the `▼`/`▶` header) to hide their steps
 
 ## Uncensored Mode
 

@@ -16,7 +16,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 
 const { loadPolicy } = require('../security/policy');
 const {
@@ -29,8 +29,121 @@ const { TOOL_SCHEMAS } = require('./schemas');
 const SAFE_COMMAND_RE = /^[A-Za-z0-9._-]+$/;
 // argv 模式下参数原样传递，只有控制字符真正危险
 const CONTROL_RE = /[\0\r\n]/;
-// 仅在退回 shell 执行时才需要额外拦截 cmd.exe 的展开符
-const WIN_SHELL_META_RE = /["%^&|<>]/;
+// shell 模式下仍要拦的构造：命令替换 / 进程替换 / heredoc。
+// 它们会让「按命令位置检查阻止名单」的静态分析失效。
+const SHELL_EVASION_RE = /\$\(|`|<\(|>\(|<</;
+
+/** 按 shell 分隔符拆开，逐段取命令名做阻止名单检查 */
+function blockedInShell(commandLine, blocked) {
+  if (!Array.isArray(blocked) || !blocked.length) return null;
+  for (const seg of String(commandLine).split(/[|&;\n]/)) {
+    const text = seg.trim().replace(/^[("']+/, '');
+    if (!text) continue;
+    const parts = text.split(/\s+/);
+    let i = 0;
+    // 跳过 FOO=bar 这类前缀
+    while (i < parts.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(parts[i])) i++;
+    const first = (parts[i] || '').replace(/^["']|["']$/g, '');
+    const name = path.basename(first).toLowerCase();
+    if (blocked.includes(name)) return name;
+  }
+  return null;
+}
+
+/** shell 模式下给参数加引号，避免参数被当成命令语法 */
+function shellQuote(arg) {
+  if (process.platform === 'win32') return '"' + arg.replace(/"/g, '""') + '"';
+  return "'" + arg.replace(/'/g, "'\\''") + "'";
+}
+
+function formatExecResult(result, commandLine, limit) {
+  if (result.error) {
+    return {
+      ok: false,
+      error: result.error.message,
+      command: commandLine,
+      ...(result.error.code === 'ETIMEDOUT' ? { timeout: true } : {}),
+    };
+  }
+  const output = String(result.stdout || '').slice(0, limit);
+  const stderr = String(result.stderr || '').slice(0, limit);
+  const truncated = result.hitLimit
+    || (result.stdout || '').length > limit
+    || (result.stderr || '').length > limit;
+  return {
+    ok: !result.timedOut && !result.aborted && result.status === 0,
+    output,
+    stderr,
+    command: commandLine,
+    exitCode: result.status,
+    ...(result.timedOut ? { timeout: true, error: '命令超时' } : {}),
+    ...(result.aborted ? { aborted: true } : {}),
+    ...(truncated ? { truncated: true } : {}),
+  };
+}
+
+/**
+ * 异步起子进程。用 spawn 而不是 spawnSync —— spawnSync 会阻塞事件循环，
+ * 多个工具调用就没法真正并行。
+ */
+function spawnAsync(command, args, options, cap) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(command, args, options);
+    } catch (err) {
+      resolve({ error: err });
+      return;
+    }
+
+    let stdout = '';
+    let stderr = '';
+    let hitLimit = false;
+    const add = (stream, chunk) => {
+      const text = String(chunk);
+      if (stream === 'out') {
+        if (stdout.length >= cap) { hitLimit = true; return; }
+        stdout += text;
+        if (stdout.length > cap) { stdout = stdout.slice(0, cap); hitLimit = true; }
+      } else {
+        if (stderr.length >= cap) { hitLimit = true; return; }
+        stderr += text;
+        if (stderr.length > cap) { stderr = stderr.slice(0, cap); hitLimit = true; }
+      }
+    };
+
+    child.stdout?.on('data', (d) => add('out', d));
+    child.stderr?.on('data', (d) => add('err', d));
+
+    // 外部 abort（用户按 Ctrl+C）要能杀掉正在跑的子进程
+    const signal = options.signal;
+    let onAbort = null;
+    if (signal) {
+      onAbort = () => { try { child.kill(); } catch { /* already gone */ } };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill(); } catch { /* already gone */ }
+    }, options.timeoutMs || 30000);
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+      resolve({ error: err });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+      resolve({ status: code, stdout, stderr, hitLimit, timedOut, aborted: !!signal?.aborted });
+    });
+
+    try { child.stdin?.end(); } catch { /* ignore */ }
+  });
+}
 
 class ToolRegistry {
   constructor(policy) {
@@ -58,11 +171,11 @@ class ToolRegistry {
     return TOOL_SCHEMAS.filter((s) => names.has(s.function.name));
   }
 
-  async execute(name, params) {
+  async execute(name, params, ctx = {}) {
     const fn = this.tools.get(name);
     if (!fn) return { ok: false, error: `Tool not found: ${name}` };
     try {
-      return await fn(params || {});
+      return await fn(params || {}, ctx);
     } catch (err) {
       const denied = err instanceof SecurityError;
       return {
@@ -194,22 +307,65 @@ class ToolRegistry {
 
   // ---------------------------------------------------------------- 命令
 
-  _execCommand(params) {
+  async _execCommand(params, ctx = {}) {
     const { command, args, cwd } = params;
     if (typeof command !== 'string' || !command) {
       return { ok: false, error: 'command 必须是非空字符串' };
     }
 
     const cmdName = path.basename(command).toLowerCase();
+    const blocked = this.policy.blockedCommands || [];
+    const allowed = this.policy.allowedCommands || [];
+
+    // -------------------------------------------------------------- shell 模式
+    // 用户显式开启后 command 是完整命令串，可以用管道/重定向。
+    // 这是有意降级：whitelist 不再生效，但阻止名单、cwd 沙箱、超时、
+    // 输出上限都保留。注意 shell 能自己 cd 或用绝对路径，所以 shell
+    // 模式实际上也放开了文件边界——UI 会常驻警示。
+    if (this.policy.allowShell) {
+      if (SHELL_EVASION_RE.test(command)) {
+        return {
+          ok: false,
+          error: 'shell 模式下不允许命令替换 / 进程替换 / heredoc',
+          denied: true,
+        };
+      }
+      const bad = blockedInShell(command, blocked);
+      if (bad) {
+        return {
+          ok: false,
+          error: `shell 模式下命令被安全策略禁止：${bad}`,
+          denied: true,
+        };
+      }
+      if (args !== undefined && args !== null && !Array.isArray(args)) {
+        return { ok: false, error: 'args 必须是字符串数组' };
+      }
+      const extra = (args || []).map((a) => {
+        if (typeof a !== 'string') throw new SecurityError('args 只能包含字符串');
+        if (CONTROL_RE.test(a)) throw new SecurityError('参数含控制字符，已拒绝');
+        return shellQuote(a);
+      });
+      const commandLine = command + (extra.length ? ' ' + extra.join(' ') : '');
+      const shellCwd = resolveSafePath(cwd || '.', this.policy);
+
+      const result = await spawnAsync(commandLine, [], {
+        cwd: shellCwd,
+        encoding: 'utf-8',
+        timeoutMs: this.policy.commandTimeoutMs,
+        shell: true,
+        signal: ctx.signal,
+      }, Math.max(1024 * 1024, this.policy.maxOutputChars * 20));
+      return formatExecResult(result, commandLine, this.policy.maxOutputChars);
+    }
+
+    // ------------------------------------------------------------ argv 模式（默认）
     if (!SAFE_COMMAND_RE.test(command)) {
       return { ok: false, error: 'command 含非法字符，不允许 shell 语法', denied: true };
     }
-
-    const blocked = this.policy.blockedCommands || [];
     if (blocked.includes(cmdName) || blocked.includes(command.toLowerCase())) {
       return { ok: false, error: `命令被安全策略禁止：${cmdName}`, denied: true };
     }
-    const allowed = this.policy.allowedCommands || [];
     if (allowed.length && !allowed.includes(cmdName)) {
       return { ok: false, error: `命令不在白名单：${cmdName}`, denied: true };
     }
@@ -222,70 +378,30 @@ class ToolRegistry {
       argList = args.map((a) => {
         if (typeof a !== 'string') throw new SecurityError('args 只能包含字符串');
         if (CONTROL_RE.test(a)) throw new SecurityError('参数含控制字符，已拒绝');
-        if (this.policy.allowShell && WIN_SHELL_META_RE.test(a)) {
-          throw new SecurityError('shell 模式下参数含危险字符，已拒绝');
-        }
+        // 这里不需要拦 " | & 之类：shell:false + argv 数组，它们只是普通字符
         return a;
       });
     }
 
     const cwdAbs = resolveSafePath(cwd || '.', this.policy);
-
-    let result = spawnSync(command, argList, {
+    const result = await spawnAsync(command, argList, {
       cwd: cwdAbs,
       encoding: 'utf-8',
-      timeout: this.policy.commandTimeoutMs,
+      timeoutMs: this.policy.commandTimeoutMs,
       shell: false,
-      input: '',
-      // maxBuffer 必须远大于展示上限，否则进程会因为输出稍多被 ENOBUFS 杀掉；
-      // 真正的截断在下面对 stdout/stderr 做。
-      maxBuffer: Math.max(1024 * 1024, this.policy.maxOutputChars * 20),
-    });
+      signal: ctx.signal,
+    }, Math.max(1024 * 1024, this.policy.maxOutputChars * 20));
 
-    // Windows 上 npm/npx 是 .cmd，shell:false 可能找不到。
-    // 只有显式开启 AGENT_ALLOW_SHELL 才允许退回 shell，且参数已校验过。
+    // Windows 上 npm/npx 是 .cmd，shell:false 找不到。
+    // 关闭 shell 时给明确提示，不悄悄退回 shell；要跑 .cmd 请显式开 shell。
     if (result.error && result.error.code === 'ENOENT' && process.platform === 'win32') {
-      if (this.policy.allowShell) {
-        const quoted = [command, ...argList].map((a) => `"${a.replace(/"/g, '""')}"`).join(' ');
-        result = spawnSync(quoted, {
-          cwd: cwdAbs,
-          encoding: 'utf-8',
-          timeout: this.policy.commandTimeoutMs,
-          shell: true,
-          input: '',
-          // maxBuffer 必须远大于展示上限，否则进程会因为输出稍多被 ENOBUFS 杀掉；
-      // 真正的截断在下面对 stdout/stderr 做。
-      maxBuffer: Math.max(1024 * 1024, this.policy.maxOutputChars * 20),
-        });
-      } else {
-        return {
-          ok: false,
-          error: `找不到命令 ${command}。Windows 上若需运行 .cmd，请设置 AGENT_ALLOW_SHELL=1`,
-        };
-      }
-    }
-
-    if (result.error) {
       return {
         ok: false,
-        error: result.error.message,
-        ...(result.error.code === 'ETIMEDOUT' ? { timeout: true } : {}),
+        error: `找不到命令 ${command}。Windows 上若需运行 .cmd，请用 /shell on 开启 shell 模式`,
       };
     }
 
-    const limit = this.policy.maxOutputChars;
-    const output = String(result.stdout || '').slice(0, limit);
-    const stderr = String(result.stderr || '').slice(0, limit);
-    const truncated = (result.stdout || '').length > limit || (result.stderr || '').length > limit;
-
-    return {
-      ok: result.status === 0,
-      output,
-      stderr,
-      command: [command, ...argList].join(' '),
-      exitCode: result.status,
-      ...(truncated ? { truncated: true } : {}),
-    };
+    return formatExecResult(result, [command, ...argList].join(' '), this.policy.maxOutputChars);
   }
 
   // ---------------------------------------------------------------- 搜索

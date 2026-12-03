@@ -109,6 +109,12 @@ class PlainUI {
       process.stdout.write(A.fg(color) + `  · 权限模式：${label}` + A.reset + '\n');
     });
 
+    a.on('shellmode', ({ enabled }) => {
+      const color = enabled ? t.err : t.muted;
+      process.stdout.write(A.fg(color)
+        + `  · shell 模式：${enabled ? '开启（工作区文件边界同时失效）' : '关闭'}` + A.reset + '\n');
+    });
+
     a.on('assistant:rewrite', () => {
       if (this.inStream) {
         process.stdout.write('\n');
