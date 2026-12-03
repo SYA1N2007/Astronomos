@@ -104,6 +104,11 @@ class PlainUI {
         + `  · 第 ${attempt} 次重试，等待 ${delayMs}ms` + A.reset + '\n');
     });
 
+    a.on('permission', ({ label, mode }) => {
+      const color = mode === 'full' ? t.warn : t.muted;
+      process.stdout.write(A.fg(color) + `  · 权限模式：${label}` + A.reset + '\n');
+    });
+
     a.on('assistant:rewrite', () => {
       if (this.inStream) {
         process.stdout.write('\n');

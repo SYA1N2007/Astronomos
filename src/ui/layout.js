@@ -13,6 +13,7 @@
 
 const A = require('./ansi');
 const { renderMarkdown } = require('./markdown');
+const { renderPalette } = require('./palette');
 
 const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const INDENT = '  ';
@@ -53,6 +54,20 @@ function formatDuration(ms) {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+/** 待发送附件行：贴在输入框正上方 */
+function renderAttachments(list, t, width) {
+  if (!Array.isArray(list) || list.length === 0) return '';
+  const names = list.map((a) => a.path);
+  const head = '[附件] ';
+  const tail = '   (/drop 清除)';
+  const room = Math.max(8, width - head.length - tail.length - 1);
+  let body = names.join(' · ');
+  if (body.length > room) body = body.slice(0, Math.max(1, room - 1)) + '…';
+  return A.fg(t.accent) + head + A.reset
+    + A.fg(t.fgStrong) + body + A.reset
+    + A.fg(t.faint) + A.dim + tail + A.reset;
+}
+
 // ---------------------------------------------------------------- 块渲染
 
 function renderBlock(block, t, width, frame) {
@@ -65,6 +80,12 @@ function renderBlock(block, t, width, frame) {
       for (const line of renderMarkdown(block.text || '', t, inner)) {
         for (const w of A.wrapText(A.stripAnsi(line) ? line : ' ', inner)) {
           out.push(INDENT + w);
+        }
+      }
+      if (Array.isArray(block.attachments) && block.attachments.length) {
+        const line = '⊞ ' + block.attachments.join(' · ');
+        for (const w of A.wrapText(line, inner)) {
+          out.push(INDENT + A.fg(t.accent) + A.dim + w + A.reset);
         }
       }
       break;
@@ -184,8 +205,30 @@ function render(state, cols, rows) {
   const statusRow = height;
   const inputStart = height - inputHeight;      // 1-based
   const dividerRow = inputStart - 1;
+
+  // 输入框上方的浮层：斜杠面板（上）+ 待发送附件行（下，贴近输入框）
+  // 浮层最多占 height - inputHeight - 5 行，否则会把转写区挤成 0 行
+  const attachLine = renderAttachments(state.attachments, t, width);
+  const overlayBudget = Math.max(0, height - inputHeight - 5);
+  const paletteBudget = Math.max(0, overlayBudget - (attachLine ? 1 : 0));
+
+  let paletteLines = [];
+  if (state.palette && paletteBudget > 0) {
+    // 再压一道 6 行上限：面板再高也不该把对话挤没
+    const rows = Math.min(6, Math.max(1, paletteBudget - 1));
+    paletteLines = renderPalette(
+      state.palette.entries || [],
+      state.palette.index || 0,
+      t,
+      width,
+      rows,
+    );
+    if (paletteLines.length > paletteBudget) paletteLines = paletteLines.slice(0, paletteBudget);
+  }
+  const overlayLines = paletteLines.concat(attachLine ? [attachLine] : []);
+
   const transcriptTop = 3;
-  const transcriptBottom = dividerRow - 1;
+  const transcriptBottom = dividerRow - 1 - overlayLines.length;
   const transcriptHeight = Math.max(1, transcriptBottom - transcriptTop + 1);
 
   // ---- 转写区内容 ----
@@ -226,7 +269,10 @@ function render(state, cols, rows) {
     lines.push(l === undefined ? bgFill('') : A.bg(t.bg) + A.padEnd(l, width) + A.reset);
   }
 
-  // 4) 输入区上分割线
+  // 4) 输入区上方的浮层 + 分割线
+  for (const l of overlayLines) {
+    lines.push(A.bg(t.bg) + A.padEnd(l, width) + A.reset);
+  }
   lines.push(A.fg(t.border) + '─'.repeat(width) + A.reset);
 
   // 5) 输入区

@@ -53,10 +53,27 @@ const DEFAULT_DENIED_PATHS = [
   '**/.git/**',
 ];
 
+/**
+ * 权限模式。只影响「文件能访问到哪」，不动命令白名单——
+ * 完全访问也不放开 shell，那是另一条独立开关（AGENT_ALLOW_SHELL）。
+ */
+const PERMISSION_MODES = {
+  workspace: { label: '仅工作区', allowOutsideWorkspace: false },
+  full: { label: '完全访问', allowOutsideWorkspace: true },
+};
+
+function applyPermissionMode(policy, mode) {
+  const m = PERMISSION_MODES[mode];
+  if (!m) throw new Error(`未知权限模式：${mode}`);
+  policy.permissionMode = mode;
+  policy.allowOutsideWorkspace = m.allowOutsideWorkspace;
+  return policy;
+}
+
 function loadPolicy(overrides = {}) {
   const root = process.env.AGENT_WORKSPACE || process.cwd();
 
-  return {
+  const policy = {
     workspaceRoot: path.resolve(root),
 
     // 工具能否访问工作区之外的路径
@@ -79,10 +96,16 @@ function loadPolicy(overrides = {}) {
 
     ...overrides,
   };
+
+  // permissionMode 由实际生效的 allowOutsideWorkspace 推导，避免两个字段打架
+  policy.permissionMode = policy.allowOutsideWorkspace ? 'full' : 'workspace';
+  return policy;
 }
 
 module.exports = {
   loadPolicy,
+  applyPermissionMode,
+  PERMISSION_MODES,
   DEFAULT_ALLOWED_COMMANDS,
   DEFAULT_BLOCKED_COMMANDS,
   DEFAULT_DENIED_PATHS,

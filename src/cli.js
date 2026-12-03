@@ -30,8 +30,13 @@ function parseArgs(argv) {
     else if (a === '--model' || a === '-m') out.model = argv[++i];
     else if (a === '--url') out.url = argv[++i];
     else if (a === '--key') out.key = argv[++i];
+    else if (a === '--access') out.access = argv[++i];
+    else if (a === '--full-access') out.access = 'full';
+    else if (a === '--workspace' || a === '-C') out.workspace = argv[++i];
     else if (a.startsWith('--theme=')) out.theme = a.slice(8);
     else if (a.startsWith('--model=')) out.model = a.slice(8);
+    else if (a.startsWith('--access=')) out.access = a.slice(9);
+    else if (a.startsWith('--workspace=')) out.workspace = a.slice(12);
     else out._.push(a);
   }
   return out;
@@ -49,6 +54,9 @@ astronomos — 终端 Agent
   -m, --model <名称>    覆盖模型
       --url <地址>      OpenAI 兼容端点
       --key <密钥>      API Key（不建议，优先用环境变量）
+  -C, --workspace <目录> 工作区根目录（默认当前目录）
+      --access <模式>   权限：workspace（仅工作区）/ full（完全访问）
+      --full-access     等价于 --access full
       --plain           强制使用非交互模式
       --no-color        禁用颜色
   -h, --help            显示帮助
@@ -56,11 +64,13 @@ astronomos — 终端 Agent
 环境变量:
   LLM_URL, LLM_API_KEY, LLM_MODEL
   AGENT_THEME, AGENT_MAX_ITERATIONS, AGENT_DATA_DIR
+  AGENT_WORKSPACE, AGENT_ALLOW_OUTSIDE
 
 快捷键:
   Enter 发送        Ctrl+C 中断 / 退出
   ↑ ↓ 历史命令     PgUp/PgDn 翻对话
   Ctrl+A/E 行首行尾 Ctrl+U/K 删除到行首/行尾
+  / 打开面板（搜命令与技能）   @路径 附带文件
   /help 查看命令
 `);
 }
@@ -81,10 +91,23 @@ function main() {
     ...(args.model ? { model: args.model } : {}),
     ...(args.url ? { llmUrl: args.url } : {}),
     ...(args.key ? { llmApiKey: args.key } : {}),
+    ...(args.workspace ? { workspaceRoot: path.resolve(args.workspace) } : {}),
   };
 
   const theme = args.theme || cfg.ui.theme;
   const agent = new Agent({ config: cfg });
+
+  // --access full 在启动时就切到完全访问；不带参数则保持仅工作区
+  if (args.access) {
+    const want = /^(full|all)$/i.test(args.access) ? 'full'
+      : /^(workspace|ws)$/i.test(args.access) ? 'workspace'
+        : null;
+    if (!want) {
+      process.stderr.write(`未知权限模式：${args.access}（可选 full / workspace）\n`);
+      process.exit(2);
+    }
+    agent.setPermissionMode(want);
+  }
 
   // 恢复上次对话。--fresh 可跳过。
   if (!args.fresh) {

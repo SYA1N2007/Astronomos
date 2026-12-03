@@ -102,7 +102,60 @@ New env vars:
 | `AGENT_COMPACT_THRESHOLD` | `0.75` | Trigger compaction at this fraction of the budget |
 | `AGENT_COMPACT_KEEP` | `6` | Recent messages kept verbatim after compaction |
 
-Test suites: `npm test`, `npm run test:v12`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`, `npm run test:v121`, `npm run test:v122`.
+Test suites: `npm test`, `npm run test:v12`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`, `npm run test:v121`, `npm run test:v122`, `npm run test:v123`, `npm run test:plugins`, `npm run test:mcp`.
+
+## Permissions, Attachments & Command Palette
+
+### Permission modes
+
+The sandbox has two modes, switchable at runtime — no restart needed:
+
+| Mode | File access |
+|---|---|
+| `workspace` (default) | Only inside the workspace root; `..`, outside absolute paths, symlink escapes, `.env` and `.git/**` are all rejected |
+| `full` | Any path the user can read |
+
+```bash
+astronomos --access full      # start in full access
+astronomos --full-access      # same thing
+astronomos -C /path/to/project
+```
+
+Inside the session: `/access` toggles, `/access full` / `/access workspace` sets it explicitly. The status bar always shows which mode is active — `⚠ 完全访问` in warning color, `🔒 仅工作区` otherwise.
+
+Full access only widens **file** reach. Shell execution stays governed by the separate `AGENT_ALLOW_SHELL` switch.
+
+### Attachments
+
+Two ways to put a file in front of the model:
+
+```
+/add src/core/agent.js src/core/llm.js     # queue files, sent with the next message
+summarize @README.md                       # inline, attaches just this message
+```
+
+- `/files` lists what is queued, `/drop` clears it
+- Attachments go through the same path sandbox as tools, so `.env` and out-of-workspace paths are refused
+- Each file is capped at 64 KB; anything longer is truncated with a marker
+- Content is appended to the user message in history, so the model still sees it in later turns
+
+### Command palette
+
+Type `/` and a searchable panel appears above the input, covering both built-in commands and installed skills. Type to filter, `↑`/`↓` to move, `Tab` or `Enter` to accept, `Esc` to dismiss.
+
+Selecting a command completes it into the input (`/model `). Selecting a skill activates it immediately.
+
+### Managing skills from the palette's perspective
+
+```
+/skill                    # list, with active marker and tool whitelist
+/skill code-review        # activate
+/skill code-review off    # deactivate
+/skill add ~/my-skills/x  # install a directory containing skill.md
+/skill rm code-review     # delete an installed skill
+```
+
+`/skill add` copies the directory into `.astronomos/skills/<name>/` and rescans, so the new skill is usable without a restart.
 
 ## Session & Cancellation
 

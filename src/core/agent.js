@@ -32,8 +32,12 @@ const { estimateMessages, estimateTokens } = require('./tokens');
 const { compactHistory, shouldCompact } = require('./compaction');
 const { COMPACTION_SYSTEM_PROMPT } = require('../prompts/compaction');
 const { buildSystemPrompt } = require('../prompts/system');
-const { loadAll } = require('../plugins/loader');
+const { loadAll, parseFrontmatter } = require('../plugins/loader');
 const { MCPClient } = require('../plugins/mcp');
+const { applyPermissionMode, loadPolicy, PERMISSION_MODES } = require('../security/policy');
+const { resolveSafePath, displayPath } = require('../security/path');
+const fs = require('fs');
+const path = require('path');
 
 // ---------------------------------------------------------------- 文本协议（降级用）
 
@@ -177,12 +181,29 @@ class StreamRouter {
 
 // ---------------------------------------------------------------- Agent
 
+/**
+ * 把附件拼到 user 消息后面。附件放在正文之后，指令仍在最前面，
+ * 模型不会因为一大段代码而漏掉用户的要求。
+ */
+function composeUserContent(text, attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return text;
+  const blocks = attachments.map((a) => {
+    const note = a.truncated ? ' (truncated)' : '';
+    return `[Attached file: ${a.path}${note}]\n\`\`\`\n${a.content}\n\`\`\``;
+  });
+  return `${text}\n\n${blocks.join('\n\n')}`;
+}
+
 class Agent extends EventEmitter {
   constructor(options = {}) {
     super();
     this.config = { ...config, ...(options.config || {}) };
     this.memory = new MemoryManager(this.config.memoryDir || './data');
-    this.tools = new ToolRegistry();
+    // 沙箱根必须和插件目录用同一个 workspaceRoot，否则 config 里指定了
+    // 工作区、工具却还在 cwd 里读写——两边会静默不一致。
+    this.tools = new ToolRegistry(loadPolicy(
+      this.config.workspaceRoot ? { workspaceRoot: path.resolve(this.config.workspaceRoot) } : {},
+    ));
     this.history = [];
     this.abortCtrl = null;
     this.busy = false;
@@ -227,7 +248,66 @@ class Agent extends EventEmitter {
       name: s.name,
       description: s.description,
       active: this.activeSkills.has(s.name),
+      tools: s.tools || null,
+      dir: s.dir,
     }));
+  }
+
+  /**
+   * 从本地目录安装技能：把含 skill.md 的目录整个复制到
+   * .astronomos/skills/<name>/，然后重新扫描。
+   *
+   * 这里的源路径是用户亲手敲的，不是模型给的，所以不走路径沙箱——
+   * 沙箱的用途是约束模型，不是约束用户。目标位置始终在插件目录内。
+   */
+  installSkill(srcDir) {
+    const src = path.resolve(String(srcDir || ''));
+    const skillFile = path.join(src, 'skill.md');
+    if (!fs.existsSync(skillFile)) throw new Error(`目录里没有 skill.md：${src}`);
+
+    const { fm } = parseFrontmatter(fs.readFileSync(skillFile, 'utf-8'));
+    const name = (fm.name || path.basename(src)).replace(/[^A-Za-z0-9._-]/g, '-');
+
+    const destRoot = path.join(this.tools.policy.workspaceRoot, '.astronomos', 'skills');
+    const dest = path.join(destRoot, name);
+    if (fs.existsSync(dest)) throw new Error(`技能已存在：${name}（先 /skill rm ${name}）`);
+
+    fs.mkdirSync(destRoot, { recursive: true });
+    fs.cpSync(src, dest, { recursive: true });
+
+    this._reloadSkills();
+    this.emit('info', { text: `技能已安装：${name}` });
+    return name;
+  }
+
+  /** 删除已安装的技能目录 */
+  removeSkill(name) {
+    const skill = this.skills.find((s) => s.name === name || s.name.toLowerCase() === String(name).toLowerCase());
+    if (!skill) throw new Error(`没有这个技能：${name}`);
+
+    const destRoot = path.join(this.tools.policy.workspaceRoot, '.astronomos', 'skills');
+    const dir = path.resolve(skill.dir || path.join(destRoot, skill.name));
+    // 只允许删插件目录内的东西，防止 dir 字段被写坏后误删
+    const rel = path.relative(destRoot, dir);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error('拒绝删除插件目录之外的路径');
+    }
+
+    fs.rmSync(dir, { recursive: true, force: true });
+    this.activeSkills.delete(skill.name);
+    this._reloadSkills();
+    this.emit('info', { text: `技能已删除：${skill.name}` });
+    return true;
+  }
+
+  _reloadSkills() {
+    const result = loadAll(this.tools.policy.workspaceRoot);
+    this.skills = result.skills;
+    // 清掉已经不存在的激活项
+    const names = new Set(this.skills.map((s) => s.name));
+    for (const n of Array.from(this.activeSkills)) {
+      if (!names.has(n)) this.activeSkills.delete(n);
+    }
   }
 
   /**
@@ -446,6 +526,57 @@ class Agent extends EventEmitter {
     this.history.length = 0;
   }
 
+  // ---------------------------------------------------------- 权限模式
+
+  getPermissionMode() {
+    return this.tools.policy.permissionMode || 'workspace';
+  }
+
+  /** 'workspace' | 'full' —— 只影响文件访问范围 */
+  setPermissionMode(mode) {
+    applyPermissionMode(this.tools.policy, mode);
+    this.emit('permission', {
+      mode,
+      label: PERMISSION_MODES[mode].label,
+      workspaceRoot: this.tools.policy.workspaceRoot,
+    });
+    return mode;
+  }
+
+  togglePermissionMode() {
+    return this.setPermissionMode(this.getPermissionMode() === 'full' ? 'workspace' : 'full');
+  }
+
+  // ---------------------------------------------------------- 附件
+
+  /**
+   * 读一个文件作为对话附件。走和工具完全相同的路径沙箱，
+   * 因此 .env / .git / 越界路径一样会被拒。
+   * @param {string} userPath
+   * @returns {{path:string, absPath:string, bytes:number, truncated:boolean, content:string}}
+   */
+  attachFile(userPath) {
+    const policy = this.tools.policy;
+    const abs = resolveSafePath(userPath, policy);
+
+    let st;
+    try { st = fs.statSync(abs); } catch { throw new Error(`文件不存在：${userPath}`); }
+    if (!st.isFile()) throw new Error(`不是文件：${userPath}`);
+
+    // 单个附件上限 64KB —— 再多就是浪费上下文，模型也读不完
+    const limit = Math.min(policy.maxFileBytes || 2 * 1024 * 1024, 64 * 1024);
+    const buf = fs.readFileSync(abs);
+    const truncated = buf.length > limit;
+
+    return {
+      path: displayPath(abs, policy),
+      absPath: abs,
+      bytes: buf.length,
+      truncated,
+      content: buf.subarray(0, limit).toString('utf-8'),
+    };
+  }
+
   /** 把历史转成 messages 数组；按当前模式选择 tool 消息格式 */
   buildMessages(userInput) {
     // 系统提示词 + 激活技能的追加内容
@@ -546,11 +677,16 @@ class Agent extends EventEmitter {
   /**
    * 跑一轮完整任务。
    * @param {string} userInput
+   * @param {object} [opts]
+   * @param {Array<{path:string, content:string, truncated?:boolean}>} [opts.attachments]
    */
-  async run(userInput) {
+  async run(userInput, opts = {}) {
     if (this.busy) throw new Error('Agent is busy');
     this.busy = true;
     this.abortCtrl = new AbortController();
+
+    // 附件拼进 user 消息本体，这样历史里也带着，后续轮次模型仍能看到
+    const composed = composeUserContent(userInput, opts.attachments);
 
     const maxIter = this.config.maxIterations || 20;
     let finalText = '';
@@ -559,7 +695,7 @@ class Agent extends EventEmitter {
     // Auto-trigger: if user message matches a skill description, activate it
     this._autoTriggerSkills(userInput);
 
-    this.history.push({ role: 'user', content: userInput });
+    this.history.push({ role: 'user', content: composed });
 
     try {
       for (let iteration = 1; iteration <= maxIter; iteration++) {
@@ -682,7 +818,7 @@ class Agent extends EventEmitter {
       // 否则历史里会留下"问了但没人答"的孤立消息，污染下一轮上下文。
       if (reason !== 'completed' && reason !== 'max_iterations'
         && this.history.length === 1 && this.history[0].role === 'user'
-        && this.history[0].content === userInput) {
+        && this.history[0].content === composed) {
         this.history.pop();
       }
 

@@ -14,6 +14,7 @@ const A = require('./ansi');
 const { render } = require('./layout');
 const { LineEditor } = require('./input');
 const { resolveTheme, listThemes } = require('./theme');
+const { buildEntries, paletteQuery, filterEntries } = require('./palette');
 
 const FRAME_MS = 16;
 const SPINNER_MS = 90;
@@ -51,6 +52,9 @@ class App {
     this.contextRatio = 0;
     this.compactWarned = false;
     this.lastCompact = null;
+    this.attachments = [];   // 待发送附件 { path, content, bytes, truncated }
+    this.palette = null;     // 斜杠面板 { entries, index }
+    this.paletteDismissed = false;
   }
 
   // ------------------------------------------------------------ 生命周期
@@ -77,6 +81,7 @@ class App {
 
     this.editor.on('change', () => {
       this.state.input = { value: this.editor.value, cursor: this.editor.cursor };
+      this._refreshPalette();
       this._schedule();
     });
     this.editor.on('submit', (text) => this._onSubmit(text));
@@ -123,6 +128,10 @@ class App {
 
     a.on('iteration', ({ n, max }) => {
       if (n > 1) this._pushInfo(`第 ${n}/${max} 轮`);
+    });
+
+    a.on('permission', ({ label }) => {
+      this._pushInfo(`权限模式：${label}`);
     });
 
     a.on('assistant:start', () => {
@@ -298,8 +307,82 @@ class App {
 
   // ------------------------------------------------------------ 输入处理
 
+  // ------------------------------------------------------------ 斜杠面板
+
+  /** 输入变化时重算面板候选。`/` 开头且未打空格才弹。 */
+  _refreshPalette() {
+    const q = paletteQuery(this.editor.value);
+    if (q === null) {
+      this.palette = null;
+      this.paletteDismissed = false;
+      this.state.palette = null;
+      return;
+    }
+    if (this.paletteDismissed) {
+      this.palette = null;
+      this.state.palette = null;
+      return;
+    }
+    const entries = filterEntries(buildEntries(this.agent.listSkills()), q);
+    this.palette = { entries, index: 0 };
+    this.state.palette = { entries, index: 0 };
+  }
+
+  /** 面板打开时优先吃掉方向键 / Tab / Enter / Esc */
+  _handlePaletteKey(key) {
+    const p = this.palette;
+    if (!p) return false;
+
+    if (key.name === 'escape') {
+      this.palette = null;
+      this.state.palette = null;
+      this.paletteDismissed = true;   // 本次输入内不再自动弹
+      this._schedule();
+      return true;
+    }
+    if (key.name === 'up' || key.name === 'down') {
+      if (p.entries.length) {
+        const d = key.name === 'up' ? -1 : 1;
+        p.index = (p.index + d + p.entries.length) % p.entries.length;
+        this.state.palette = { entries: p.entries, index: p.index };
+      }
+      this._schedule();
+      return true;
+    }
+    if (key.name === 'tab' || key.name === 'return' || key.name === 'enter') {
+      this._applyPalette();
+      return true;
+    }
+    return false;
+  }
+
+  /** 选中项：命令补全到输入框，技能直接激活 */
+  _applyPalette() {
+    const p = this.palette;
+    if (!p || !p.entries.length) return;
+    const entry = p.entries[p.index];
+    this.palette = null;
+    this.state.palette = null;
+
+    if (entry.kind === 'skill') {
+      this.editor.clear();
+      this.paletteDismissed = true;
+      this.agent.activateSkill(entry.name);
+      this._schedule();
+      return;
+    }
+
+    this.editor.setValue(entry.insert);
+    this.paletteDismissed = false;
+    this._refreshPalette();
+    this._schedule();
+  }
+
   _onKey(str, key) {
     if (!key) return;
+    // 面板优先
+    if (this.palette && this._handlePaletteKey(key)) return;
+
     // 不忙且输入为空时，单键快捷操作
     if (!this.busy && this.editor.value === '' && str && str.length === 1) {
       if (str === 'u') { this._undoLast(); return; }
@@ -379,19 +462,52 @@ class App {
       return;
     }
 
-    this.state.blocks.push({ type: 'user', text });
+    // `@路径` 内联附件：解析失败的原样留在文本里，别把用户的话吃掉
+    const inline = this._extractInlineFiles(text);
+    const attachments = this.attachments.concat(inline.files);
+    const displayText = inline.text || text;
+
+    this.state.blocks.push({
+      type: 'user',
+      text: displayText,
+      attachments: attachments.map((a) => a.path),
+    });
     this.msgCount += 1;
+    this.attachments = [];
+    this.state.attachments = [];
     this.state.input = { value: '', cursor: 0 };
     this._stick();
     this._schedule();
 
     try {
-      await this.agent.run(text);
+      await this.agent.run(displayText, { attachments });
     } catch (err) {
       this._pushError(err.message);
       this.busy = false;
     }
     this._schedule();
+  }
+
+  /**
+   * 从文本里抽出 `@path` 形式的附件。
+   * @returns {{text:string, files:Array}}
+   */
+  _extractInlineFiles(text) {
+    const files = [];
+    const kept = [];
+    for (const token of String(text).split(/(\s+)/)) {
+      if (token.length > 1 && token[0] === '@') {
+        try {
+          files.push(this.agent.attachFile(token.slice(1)));
+          continue;
+        } catch (err) {
+          this._pushInfo(`附件跳过：${token.slice(1)}（${err.message}）`);
+        }
+      }
+      kept.push(token);
+    }
+    const cleaned = kept.join('').replace(/\s{2,}/g, ' ').trim();
+    return { text: cleaned, files };
   }
 
   _runCommand(raw) {
@@ -400,10 +516,70 @@ class App {
 
     switch (cmd) {
       case 'help':
-        this._pushInfo('/help  命令列表　/model [名称]  切换模型　/theme [名称]  切换主题　/skill [名称]  技能　/clear  清屏　/reset  重置上下文　/exit  退出');
+        this._pushInfo('/help  命令列表　/model [名称]  切换模型　/theme [名称]  切换主题　/clear  清屏　/reset  重置上下文　/exit  退出');
+        this._pushInfo('/access [full|workspace]  权限模式　/add <路径>  添加文件　/files  查看附件　/drop  清空附件');
+        this._pushInfo('/skill [名称]  激活技能　/skill add <目录>  从本地安装　/skill rm <名称>  删除');
         this._pushInfo('快捷键：u 撤回　y 复制　m 切换模型');
+        this._pushInfo('输入 / 打开面板（搜索命令与技能，↑↓ 选择，Tab 确认）');
+        this._pushInfo('输入 @路径 把文件直接带进这条消息');
         this._pushInfo('插件：.astronomos/tools/ 放工具，.astronomos/skills/ 放技能');
         this._pushInfo(`可用主题：${listThemes().join(' / ')}`);
+        break;
+
+      case 'access': {
+        if (!arg) {
+          this.agent.togglePermissionMode();
+          break;
+        }
+        const want = /^(full|all|完全访问|完全)$/i.test(arg) ? 'full'
+          : /^(workspace|ws|仅工作区|工作区)$/i.test(arg) ? 'workspace'
+            : null;
+        if (!want) {
+          this._pushInfo('用法：/access [full|workspace]　不带参数则切换');
+          break;
+        }
+        this.agent.setPermissionMode(want);
+        break;
+      }
+
+      case 'add': {
+        if (!arg) {
+          this._pushInfo('用法：/add <路径> [更多路径]　也可直接在消息里写 @路径');
+          break;
+        }
+        let added = 0;
+        for (const p of arg.split(/\s+/).filter(Boolean)) {
+          try {
+            const a = this.agent.attachFile(p);
+            this.attachments.push(a);
+            added += 1;
+            const kb = (a.bytes / 1024).toFixed(1);
+            this._pushInfo(`已添加 ${a.path}（${kb} KB${a.truncated ? '，已截断' : ''}）`);
+          } catch (err) {
+            this._pushInfo(`添加失败 ${p}：${err.message}`);
+          }
+        }
+        if (added) this._pushInfo(`共 ${this.attachments.length} 个附件，发送后自动清空`);
+        break;
+      }
+
+      case 'files': {
+        if (!this.attachments.length) {
+          this._pushInfo('没有待发送的附件。用 /add <路径> 或消息里写 @路径');
+          break;
+        }
+        this._pushInfo(`待发送附件（${this.attachments.length}）：`);
+        for (const a of this.attachments) {
+          const kb = (a.bytes / 1024).toFixed(1);
+          this._pushInfo(`  ${a.path}　${kb} KB${a.truncated ? '　已截断' : ''}`);
+        }
+        break;
+      }
+
+      case 'drop':
+        this.attachments = [];
+        this.state.attachments = [];
+        this._pushInfo('附件已清空');
         break;
 
       case 'theme': {
@@ -450,18 +626,48 @@ class App {
           } else {
             this._pushInfo('可用技能：');
             for (const s of skills) {
-              this._pushInfo(`  ${s.active ? '●' : '○'} ${s.name}${s.description ? ' — ' + s.description : ''}`);
+              const tools = s.tools && s.tools.length ? `　[${s.tools.join(', ')}]` : '';
+              this._pushInfo(`  ${s.active ? '●' : '○'} ${s.name}${s.description ? ' — ' + s.description : ''}${tools}`);
             }
-            this._pushInfo('用法：/skill <名称> 激活　/skill <名称> off 停用');
+          }
+          this._pushInfo('用法：/skill <名称> 激活　/skill <名称> off 停用');
+          this._pushInfo('　　　/skill add <目录> 从本地安装　/skill rm <名称> 删除');
+          this._pushInfo('提示：输入 / 打开面板，可直接搜索并选中技能');
+          break;
+        }
+
+        const parts = arg.split(/\s+/);
+        const sub = parts[0].toLowerCase();
+
+        if (sub === 'add') {
+          const src = parts.slice(1).join(' ');
+          if (!src) { this._pushInfo('用法：/skill add <含 skill.md 的目录>'); break; }
+          try {
+            this.agent.installSkill(src);
+            this._refreshPalette();
+          } catch (err) {
+            this._pushInfo(`安装失败：${err.message}`);
           }
           break;
         }
-        if (arg.toLowerCase() === 'off' || arg.toLowerCase() === 'deactivate') {
+
+        if (sub === 'rm' || sub === 'remove') {
+          const name = parts[1];
+          if (!name) { this._pushInfo('用法：/skill rm <名称>'); break; }
+          try {
+            this.agent.removeSkill(name);
+            this._refreshPalette();
+          } catch (err) {
+            this._pushInfo(`删除失败：${err.message}`);
+          }
+          break;
+        }
+
+        if (sub === 'off' || sub === 'deactivate') {
           this._pushInfo('用法：/skill <名称> off 停用特定技能');
           break;
         }
-        // arg 可能是 "名称 off"
-        const parts = arg.split(/\s+/);
+
         const name = parts[0];
         const off = parts[1] && parts[1].toLowerCase() === 'off';
         if (off) {
@@ -514,6 +720,14 @@ class App {
     parts.push(A.fg(t.muted) + model + A.reset);
     parts.push(A.fg(t.faint) + A.dim + '[m 切换]' + A.reset);
 
+    // 权限模式：完全访问用警示色，别让人忘了自己开的是哪一档
+    const mode = this.agent.getPermissionMode ? this.agent.getPermissionMode() : 'workspace';
+    if (mode === 'full') {
+      parts.push(A.fg(t.warn) + A.bold + '⚠ 完全访问' + A.reset);
+    } else {
+      parts.push(A.fg(t.faint) + A.dim + '🔒 仅工作区' + A.reset);
+    }
+
     if (this.busy) {
       const secs = ((Date.now() - this.startedAt) / 1000).toFixed(1);
       parts.push(`${secs}s`);
@@ -526,6 +740,9 @@ class App {
     if (this.lastCompact) {
       parts.push(A.fg(t.faint) + A.dim + `压缩 ${this.lastCompact}` + A.reset);
     }
+    if (this.attachments.length) {
+      parts.push(A.fg(t.accent) + `附件 ${this.attachments.length}` + A.reset);
+    }
     return parts.join('  ·  ');
   }
 
@@ -536,6 +753,10 @@ class App {
     this.state.header.model = this.header.model;
     this.state.header.cwd = this.header.cwd;
     this.state.header.right = this.theme.name;
+    this.state.attachments = this.attachments;
+    this.state.palette = this.palette
+      ? { entries: this.palette.entries, index: this.palette.index }
+      : null;
 
     this.state.status = {
       left: this._statusText(),
