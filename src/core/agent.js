@@ -42,6 +42,7 @@ const { applyPermissionMode, setShellEnabled, loadPolicy, PERMISSION_MODES } = r
 const { resolveSafePath, displayPath } = require('../security/path');
 const fs = require('fs');
 const path = require('path');
+const { ProviderStore } = require('../providers/store');
 
 // ---------------------------------------------------------------- 文本协议（降级用）
 
@@ -216,6 +217,12 @@ class Agent extends EventEmitter {
     // 原生工具调用是否可用。首次判定不支持后永久降级为文本协议。
     this.nativeTools = this.config.enableNativeTools !== false;
     this.lastContextTokens = 0;
+
+    // 模型提供商：store 可由外部注入，多会话共享同一份用户级配置；
+    // providerId / modelName 是会话级状态，各任务可以跑不同模型。
+    this.providers = options.providers || new ProviderStore({ dir: this.config.providerDir });
+    this.providerId = this.providers.getActiveId() || null;
+    this.modelName = this.config.model;
 
     // 加载本地插件
     this.skills = [];
@@ -568,6 +575,85 @@ class Agent extends EventEmitter {
     return this.setShellMode(!this.getShellMode());
   }
 
+  // ---------------------------------------------------------- 模型 / 提供商
+
+  /** 当前会话实际用于请求的 provider + model */
+  connection() {
+    // 只有用户真的写过 providers.json 才以它为准。否则不能让 store 里
+    // 自动生成的 legacy 默认项盖掉调用方传入的 config.llmUrl / model。
+    const configured = this.providerId
+      && this.providers.configFile
+      && fs.existsSync(this.providers.configFile);
+    if (configured) {
+      return this.providers.connection({
+        providerId: this.providerId,
+        model: this.modelName,
+      });
+    }
+    // 没有配置 provider 时退回旧环境变量，保持兼容
+    return {
+      providerId: 'legacy',
+      providerName: 'LLM_URL',
+      protocol: 'openai-chat',
+      url: this.config.llmUrl,
+      apiKey: this.config.llmApiKey,
+      headers: {},
+      model: this.modelName || this.config.model,
+      models: [],
+    };
+  }
+
+  getModelInfo() {
+    const c = this.connection();
+    return { providerId: c.providerId, providerName: c.providerName, model: c.model, protocol: c.protocol };
+  }
+
+  /** 切换当前会话的提供商；不带 model 时用该 provider 的首个模型 */
+  useProvider(id, model = null) {
+    const p = this.providers.get(id);
+    if (!p) throw new Error(`没有这个提供商：${id}`);
+    this.providerId = id;
+    this.modelName = model || (p.models || [])[0] || this.config.model;
+    // 协议不支持原生工具时，让调用层自己降级；这里重置标志以便重新探测
+    this.nativeTools = this.config.enableNativeTools !== false;
+    this.emit('modelchange', this.getModelInfo());
+    return this.getModelInfo();
+  }
+
+  /** 真正改变请求里的 model（不是只改界面标签） */
+  useModel(model) {
+    if (!model) throw new Error('模型名不能为空');
+    this.modelName = String(model);
+    this.emit('modelchange', this.getModelInfo());
+    return this.getModelInfo();
+  }
+
+  listProviders() {
+    return this.providers.list();
+  }
+
+  addProvider(spec, opts) {
+    return this.providers.add(spec, opts);
+  }
+
+  updateProvider(id, patch) {
+    return this.providers.update(id, patch);
+  }
+
+  removeProvider(id) {
+    if (this.providerId === id) {
+      const next = this.providers.list().find((p) => p.id !== id);
+      this.providerId = next?.id || null;
+      this.modelName = this.config.model;
+    }
+    return this.providers.remove(id);
+  }
+
+  listModels() {
+    const c = this.connection();
+    return c.models || [];
+  }
+
   // ---------------------------------------------------------- 附件
 
   /**
@@ -672,10 +758,13 @@ class Agent extends EventEmitter {
       history: this.history,
       keepRecent: this.config.compactKeepRecent,
       summarize: async (text) => {
+        const c = this.connection();
         const r = await streamChat({
-          url: this.config.llmUrl,
-          apiKey: this.config.llmApiKey,
-          model: this.config.model,
+          url: c.url,
+          apiKey: c.apiKey,
+          model: c.model,
+          protocol: c.protocol,
+          headers: c.headers,
           messages: [
             { role: 'system', content: COMPACTION_SYSTEM_PROMPT },
             { role: 'user', content: text },
@@ -907,11 +996,14 @@ class Agent extends EventEmitter {
 
   async _callLLM({ messages, router, onText }) {
     const tools = this._getFilteredToolSchemas();
+    const c = this.connection();
 
     const attempt = (useTools) => streamChat({
-      url: this.config.llmUrl,
-      apiKey: this.config.llmApiKey,
-      model: this.config.model,
+      url: c.url,
+      apiKey: c.apiKey,
+      model: c.model,
+      protocol: c.protocol,
+      headers: c.headers,
       messages,
       tools: useTools ? tools : undefined,
       temperature: this.config.temperature,

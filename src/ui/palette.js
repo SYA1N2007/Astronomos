@@ -17,6 +17,7 @@ const COMMANDS = [
   { name: 'access', desc: '权限模式：仅工作区 / 完全访问' },
   { name: 'shell', desc: 'shell 模式开关：允许管道 / 重定向' },
   { name: 'steps', desc: '折叠 / 展开工具步骤分组' },
+  { name: 'provider', desc: '模型提供商：列表 / 添加 / 切换 / 删除' },
   { name: 'add', desc: '添加文件到上下文', usage: '<路径>' },
   { name: 'files', desc: '查看已添加的附件' },
   { name: 'drop', desc: '清除所有附件' },
@@ -63,6 +64,33 @@ function paletteQuery(value) {
   if (typeof value !== 'string') return null;
   const m = /^\/([^\s]*)$/.exec(value);
   return m ? m[1] : null;
+}
+
+/**
+ * `/model <query>` 打开模型候选面板。
+ * 和斜杠命令面板互斥：一旦打了空格就进入模型模式。
+ */
+function modelPickerQuery(value) {
+  if (typeof value !== 'string') return null;
+  const m = /^\/model\s+(.*)$/.exec(value);
+  return m ? m[1] : null;
+}
+
+/** 把模型目录变成面板候选；目录外的输入也作为一个可选项 */
+function buildModelEntries(models, query = '') {
+  const names = Array.isArray(models) ? models.slice() : [];
+  if (query && !names.some((n) => n.toLowerCase() === query.toLowerCase())) {
+    names.unshift(query);
+  }
+  return names.map((name, i) => ({
+    kind: 'model',
+    name,
+    desc: i === 0 && query && name.toLowerCase() === query.toLowerCase()
+      ? '使用这个模型 ID'
+      : '模型目录',
+    insert: `/model ${name}`,
+    label: name,
+  }));
 }
 
 /** 子串匹配，名称优先于描述 */
@@ -135,6 +163,8 @@ module.exports = {
   COMMANDS,
   buildEntries,
   paletteQuery,
+  modelPickerQuery,
+  buildModelEntries,
   filterEntries,
   renderPalette,
 };

@@ -17,7 +17,9 @@ const A = require('./ansi');
 const { render } = require('./layout');
 const { LineEditor } = require('./input');
 const { resolveTheme, listThemes } = require('./theme');
-const { buildEntries, paletteQuery, filterEntries } = require('./palette');
+const {
+  buildEntries, paletteQuery, modelPickerQuery, buildModelEntries, filterEntries,
+} = require('./palette');
 const { Session, createSession } = require('../core/session');
 
 const FRAME_MS = 16;
@@ -48,6 +50,9 @@ class App {
     this.attachments = [];   // 待发送附件 { path, content, bytes, truncated }
     this.palette = null;     // 斜杠面板 { entries, index }
     this.paletteDismissed = false;
+
+    // 所有会话共享同一份用户级 provider 配置；会话各自记住当前模型
+    this.providers = agent.providers;
 
     // 第一个会话沿用 CLI 传进来的 Agent，保留启动参数与恢复的历史
     const first = new Session({
@@ -82,7 +87,7 @@ class App {
   }
 
   _newSession() {
-    const s = createSession(this.config);
+    const s = createSession(this.config, { providers: this.providers });
     this.sessions.push(s);
     this._bindAgent(s);
     this._welcome(s);
@@ -207,6 +212,14 @@ class App {
       this._pushInfo(enabled
         ? 'shell 模式已开启：命令可用管道与重定向，工作区文件边界同时失效'
         : 'shell 模式已关闭：恢复 argv 模式与工作区边界', s);
+    });
+
+    a.on('modelchange', ({ providerName, model }) => {
+      if (s.id === this.activeId) {
+        this.header.model = model;
+        this.state.header.model = model;
+      }
+      this._pushInfo(`模型已切换：${providerName} / ${model}`, s);
     });
 
     a.on('assistant:start', () => {
@@ -407,6 +420,20 @@ class App {
   // ------------------------------------------------------------ 斜杠面板
 
   _refreshPalette() {
+    // /model <query> 走模型候选，不走命令面板
+    const mq = modelPickerQuery(this.editor.value);
+    if (mq !== null) {
+      if (this.paletteDismissed) {
+        this.palette = null;
+        this.state.palette = null;
+        return;
+      }
+      const entries = filterEntries(buildModelEntries(this.agent.listModels(), mq), mq);
+      this.palette = { entries, index: 0, mode: 'model' };
+      this.state.palette = { entries, index: 0 };
+      return;
+    }
+
     const q = paletteQuery(this.editor.value);
     if (q === null) {
       this.palette = null;
@@ -458,6 +485,12 @@ class App {
     this.palette = null;
     this.state.palette = null;
 
+    if (entry.kind === 'model') {
+      this.editor.clear();
+      this._applyModel(entry.name);
+      return;
+    }
+
     if (entry.kind === 'skill') {
       this.editor.clear();
       this.paletteDismissed = true;
@@ -473,6 +506,19 @@ class App {
   }
 
   // ------------------------------------------------------------ 键盘
+
+  /** 真正改变请求模型（agent.config.model 不再是唯一真相） */
+  _applyModel(model) {
+    try {
+      const info = this.agent.useModel(model);
+      this.header.model = info.model;
+      this.state.header.model = info.model;
+      this._pushInfo(`模型切换为 ${info.providerName} / ${info.model}`);
+    } catch (err) {
+      this._pushInfo(`模型切换失败：${err.message}`);
+    }
+    this._schedule();
+  }
 
   _onKey(str, key) {
     if (!key) return;
@@ -617,7 +663,8 @@ class App {
 
     switch (cmd) {
       case 'help':
-        this._pushInfo('/help  命令列表　/model [名称]  切换模型　/theme [名称]  切换主题　/clear  清屏　/reset  重置上下文　/exit  退出');
+        this._pushInfo('/help  命令列表　/model [名称]  选模型　/provider  模型提供商管理　/theme [名称]  切换主题');
+        this._pushInfo('/clear  清屏　/reset  重置上下文　/exit  退出');
         this._pushInfo('/access [full|workspace]  权限模式　/shell [on|off]  shell 模式');
         this._pushInfo('/add <路径>  添加文件　/files  查看附件　/drop  清空附件');
         this._pushInfo('/skill [名称]  激活技能　/skill add <目录>  安装　/skill rm <名称>  删除');
@@ -665,6 +712,113 @@ class App {
           this._pushInfo(`  ${mark} #${x.id} ${x.title}　${state}　${x.msgCount} 轮`);
         }
         this._pushInfo('用法：/session new　/session <id>　/session close [id]　/session rename <标题>');
+        break;
+      }
+
+      // -------------------------------------------------- 模型 / 提供商
+      case 'model': {
+        if (!arg) {
+          const info = a.getModelInfo();
+          this._pushInfo(`当前模型：${info.providerName} / ${info.model}（${info.protocol}）`);
+          this._pushInfo('用法：/model <名称>　或按 m 打开模型选择面板');
+          break;
+        }
+        this._applyModel(arg);
+        break;
+      }
+
+      case 'provider': {
+        const parts = arg.split(/\s+/).filter(Boolean);
+        const sub = (parts[0] || 'list').toLowerCase();
+        const { CATALOG } = require('../providers/catalog');
+
+        if (sub === 'catalog') {
+          this._pushInfo('内置目录（/provider add <id> 添加）：');
+          for (const p of CATALOG) {
+            this._pushInfo(`  ${p.id}　${p.name}　${p.protocol}　${p.models.length} 个模型`);
+          }
+          break;
+        }
+        if (sub === 'add') {
+          const id = parts[1];
+          if (!id) { this._pushInfo('用法：/provider add <内置 id>'); break; }
+          try {
+            const p = a.addProvider({}, { catalog: id });
+            this._pushInfo(`已添加 ${p.id}（${p.name}）；用 /provider key ${p.id} <密钥> 配置鉴权`);
+          } catch (err) { this._pushInfo(`添加失败：${err.message}`); }
+          break;
+        }
+        if (sub === 'custom') {
+          const id = parts[1];
+          const url = parts[2];
+          const protocol = parts[3] || 'openai-chat';
+          if (!id || !url) {
+            this._pushInfo('用法：/provider custom <id> <API地址> [openai-chat|anthropic|gemini]');
+            break;
+          }
+          try {
+            const p = a.addProvider({ id, name: id, url, protocol });
+            this._pushInfo(`已创建自定义提供商 ${p.id}（${p.protocol}）`);
+            this._pushInfo(`接着用 /provider models ${p.id} a,b 和 /provider key ${p.id} <密钥>`);
+          } catch (err) { this._pushInfo(`创建失败：${err.message}`); }
+          break;
+        }
+        if (sub === 'use') {
+          if (!parts[1]) { this._pushInfo('用法：/provider use <id>'); break; }
+          try {
+            const info = a.useProvider(parts[1]);
+            this.header.model = info.model;
+            this.state.header.model = info.model;
+            this._pushInfo(`已切换到 ${info.providerName} / ${info.model}`);
+          } catch (err) { this._pushInfo(`切换失败：${err.message}`); }
+          break;
+        }
+        if (sub === 'rm' || sub === 'remove') {
+          if (!parts[1]) { this._pushInfo('用法：/provider rm <id>'); break; }
+          try { a.removeProvider(parts[1]); this._pushInfo(`已删除 ${parts[1]}`); }
+          catch (err) { this._pushInfo(`删除失败：${err.message}`); }
+          break;
+        }
+        if (sub === 'key') {
+          if (!parts[1] || !parts[2]) { this._pushInfo('用法：/provider key <id> <密钥 或 env:VARNAME>'); break; }
+          try {
+            a.updateProvider(parts[1], { key: parts.slice(2).join(' ') });
+            this._pushInfo(`已更新 ${parts[1]} 的密钥（明文只存 ~/.astronomos/credentials.json）`);
+          } catch (err) { this._pushInfo(`更新失败：${err.message}`); }
+          break;
+        }
+        if (sub === 'models') {
+          const id = parts[1];
+          if (!id) { this._pushInfo('用法：/provider models <id> [模型1,模型2]'); break; }
+          const modelsArg = parts.slice(2).join(' ');
+          try {
+            if (modelsArg) {
+              a.updateProvider(id, { models: modelsArg.split(',').map((x) => x.trim()).filter(Boolean) });
+              this._pushInfo(`已更新 ${id} 的模型目录`);
+            }
+            const p = a.providers.get(id);
+            this._pushInfo(`${id} 的模型目录：${(p.models || []).join(', ') || '（空，仍可手动输入模型 ID）'}`);
+          } catch (err) { this._pushInfo(`操作失败：${err.message}`); }
+          break;
+        }
+        if (sub === 'edit') {
+          const id = parts[1];
+          const json = parts.slice(2).join(' ');
+          if (!id || !json) { this._pushInfo('用法：/provider edit <id> <JSON>，例：{"name":"我的"'); break; }
+          try {
+            const patch = JSON.parse(json);
+            a.updateProvider(id, patch);
+            this._pushInfo(`已更新 ${id}`);
+          } catch (err) { this._pushInfo(`更新失败：${err.message}`); }
+          break;
+        }
+        this._pushInfo(`模型提供商（${a.listProviders().length}）：`);
+        for (const p of a.listProviders()) {
+          const mark = p.active ? '●' : '○';
+          this._pushInfo(`  ${mark} ${p.id}　${p.name}　${p.protocol}　${p.modelCount} 个模型${p.enabled ? '' : '　已停用'}`);
+        }
+        this._pushInfo('/provider catalog | add <id> | custom <id> <url> | use <id> | rm <id>');
+        this._pushInfo('/provider key <id> <密钥|env:VAR> | models <id> [a,b] | edit <id> <JSON>');
         break;
       }
 
@@ -867,7 +1021,7 @@ class App {
 
     this.state.status = {
       left: this._statusText(s),
-      right: this.busy ? 'Ctrl+C 中断 · Tab 切换' : 'Enter 发送 · /help · Tab 切换',
+      right: this.busy ? 'Ctrl+C 中断 · Tab 切换' : 'm 选模型 · Enter 发送 · /help',
     };
 
     const { lines, cursor } = render(this.state, cols, rows);
@@ -885,9 +1039,12 @@ class App {
   _statusText(s = this.active) {
     const t = this.theme;
     const parts = [];
-    const model = this.header.model || 'llm';
+    const info = s.agent.getModelInfo ? s.agent.getModelInfo() : null;
+    const model = info && info.providerName
+      ? `${info.providerName}/${info.model}`
+      : (this.header.model || 'llm');
     parts.push(A.fg(t.muted) + model + A.reset);
-    parts.push(A.fg(t.faint) + A.dim + '[m 切换]' + A.reset);
+    parts.push(A.fg(t.faint) + A.dim + '[m 选模型]' + A.reset);
 
     const mode = s.agent.getPermissionMode ? s.agent.getPermissionMode() : 'workspace';
     if (mode === 'full') {

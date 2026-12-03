@@ -55,6 +55,42 @@ LLM_URL=http://localhost:1234/v1/chat/completions npm start
 LLM_URL=http://localhost:11434/v1/chat/completions npm start
 ```
 
+For persistent, switchable providers use the in-app manager instead — see [Model Providers](#model-providers).
+
+### Model Providers
+
+Providers are stored in `~/.astronomos/providers.json` (user-level, never in the repo). Keys are **not** stored there:
+
+- `env:VARNAME` reads the key from an environment variable (recommended)
+- a plain key goes into `~/.astronomos/credentials.json` only (chmod 600 where supported)
+- local endpoints such as Ollama need no key
+
+```
+/provider                            list configured providers
+/provider catalog                    show the built-in directory
+/provider add deepseek               add from the built-in directory
+/provider custom <id> <url> [proto]  add a custom API endpoint
+/provider use <id>                   use this provider in the current task
+/provider key <id> <key|env:VAR>     set the API key
+/provider models <id> a,b,c          set the model catalog
+/provider edit <id> <JSON>           patch name/url/protocol/headers/models
+/provider rm <id>                    remove
+```
+
+Built-in directory covers DeepSeek, OpenAI, Anthropic, Kimi, Groq, Mistral, SiliconFlow, MiniMax, Gemini, Ollama and LM Studio. Custom endpoints support three protocols:
+
+| Protocol | Notes |
+|---|---|
+| `openai-chat` | Default. Also works with nearly every OpenAI-compatible gateway |
+| `anthropic` | Anthropic Messages API. `system` is extracted, `tool_result` blocks and `input_json_delta` are handled |
+| `gemini` | `generateContent` streaming. Key and model go in the URL |
+
+### Selecting a model
+
+Press `m` or type `/model ` at the input — a searchable model panel opens above the prompt. `↑`/`↓` to move, `Tab`/`Enter` to accept, `Esc` to dismiss. IDs outside the catalog are accepted too, so you can send to a model the directory does not list.
+
+`/model <name>` sets it directly. The status bar shows `provider/model`; each task keeps its own selection, so parallel sessions can run different models. Switching a model actually changes the request body — the old behavior where `/model` only relabeled the UI is gone.
+
 ## Configuration
 
 | Env Var | Default | Description |
@@ -102,7 +138,7 @@ New env vars:
 | `AGENT_COMPACT_THRESHOLD` | `0.75` | Trigger compaction at this fraction of the budget |
 | `AGENT_COMPACT_KEEP` | `6` | Recent messages kept verbatim after compaction |
 
-Test suites: `npm test`, `npm run test:v12`, `npm run test:v121`, `npm run test:v122`, `npm run test:v123`, `npm run test:v124`, `npm run test:v125`, `npm run test:plugins`, `npm run test:mcp`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`.
+Test suites: `npm test`, `npm run test:v12`, `npm run test:v121`, `npm run test:v122`, `npm run test:v123`, `npm run test:v124`, `npm run test:v125`, `npm run test:v131`, `npm run test:plugins`, `npm run test:mcp`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`.
 
 ## Permissions, Attachments & Command Palette
 

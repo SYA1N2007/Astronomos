@@ -52,7 +52,7 @@ class Session {
  * 新会话用独立的 memoryDir，避免几个 Agent 同时写同一个 conversation.json。
  * 第一个会话沿用原 dataDir，保持旧对话可恢复。
  */
-function createSession(config, { first = false } = {}) {
+function createSession(config, { first = false, providers = null } = {}) {
   const id = ++seq;
   const baseDir = config.memoryDir || './data';
   const memoryDir = first ? baseDir : path.join(baseDir, 'sessions', String(id));
@@ -61,7 +61,7 @@ function createSession(config, { first = false } = {}) {
     try { fs.mkdirSync(memoryDir, { recursive: true }); } catch { /* ignore */ }
   }
 
-  const agent = new Agent({ config: { ...config, memoryDir } });
+  const agent = new Agent({ config: { ...config, memoryDir }, providers });
   return new Session({ id, agent, baseDir });
 }
 

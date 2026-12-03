@@ -16,6 +16,16 @@
 const DEFAULT_TIMEOUT_MS = 120000;
 const MAX_RETRIES = 3;
 
+const PROTOCOLS = {
+  'openai-chat': require('../llm/protocols/openai'),
+  anthropic: require('../llm/protocols/anthropic'),
+  gemini: require('../llm/protocols/gemini'),
+};
+
+function protocolAdapter(name) {
+  return PROTOCOLS[name] || PROTOCOLS['openai-chat'];
+}
+
 class LLMError extends Error {
   constructor(message, { status, body, retryable = false } = {}) {
     super(message);
@@ -55,10 +65,15 @@ function finalizeToolCalls(acc) {
     if (!slot || !slot.name) continue;
     let args = {};
     const raw = slot.arguments || '{}';
-    try {
-      args = JSON.parse(raw);
-    } catch {
-      args = { __raw: raw };
+    // Anthropic / Gemini 适配器给出的是对象，OpenAI 给的是字符串
+    if (raw && typeof raw === 'object') {
+      args = raw;
+    } else {
+      try {
+        args = JSON.parse(raw);
+      } catch {
+        args = { __raw: raw };
+      }
     }
     out.push({ id: slot.id || `call_${out.length}`, name: slot.name, arguments: args, rawArguments: raw });
   }
@@ -116,27 +131,15 @@ async function streamChatOnce(opts) {
     tools, toolChoice,
     temperature = 0.7, maxTokens = 2048,
     signal, onDelta,
+    protocol = 'openai-chat',
+    headers: extraHeaders = {},
   } = opts;
 
-  const body = {
-    model,
-    messages,
-    temperature,
-    max_tokens: maxTokens,
-    stream: true,
-    stream_options: { include_usage: true },
-  };
-
-  if (Array.isArray(tools) && tools.length) {
-    body.tools = tools;
-    body.tool_choice = toolChoice || 'auto';
-  }
-
-  const headers = {
-    'Content-Type': 'application/json',
-    Accept: 'text/event-stream',
-  };
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const adapter = protocolAdapter(protocol);
+  const built = adapter.buildRequest({
+    url, apiKey, model, messages, tools, toolChoice,
+    temperature, maxTokens, headers: extraHeaders,
+  });
 
   // 组合外部取消信号 + 超时
   const ctrl = new AbortController();
@@ -149,10 +152,10 @@ async function streamChatOnce(opts) {
 
   let resp;
   try {
-    resp = await fetch(url, {
+    resp = await fetch(built.url, {
       method: 'POST',
-      headers,
-      body: JSON.stringify(body),
+      headers: built.headers,
+      body: JSON.stringify(built.body),
       signal: ctrl.signal,
     });
   } catch (err) {
@@ -176,26 +179,16 @@ async function streamChatOnce(opts) {
   if (contentType.includes('application/json')) {
     clearTimeout(timer);
     const data = await resp.json();
-    const message = data.choices?.[0]?.message || {};
-    const content = message.content || '';
-    if (content && onDelta) onDelta(content, content);
-
-    const acc = [];
-    if (Array.isArray(message.tool_calls)) {
-      for (const tc of message.tool_calls) {
-        acc.push({
-          id: tc.id,
-          name: tc.function?.name || '',
-          arguments: tc.function?.arguments || '',
-        });
-      }
-    }
+    const parsed = adapter.parseJson(data, (delta) => {
+      if (onDelta) onDelta(delta, delta);
+    });
+    if (parsed.content && onDelta) onDelta(parsed.content, parsed.content);
 
     return {
-      content,
-      toolCalls: finalizeToolCalls(acc),
-      usage: data.usage || null,
-      finishReason: data.choices?.[0]?.finish_reason || null,
+      content: parsed.content,
+      toolCalls: finalizeToolCalls(parsed.toolCalls),
+      usage: parsed.usage,
+      finishReason: parsed.finishReason,
     };
   }
 
@@ -210,9 +203,10 @@ async function streamChatOnce(opts) {
 
   let buffer = '';
   let content = '';
-  let usage = null;
-  let finishReason = null;
-  const toolAcc = [];
+  const parser = adapter.createParser((delta) => {
+    content += delta;
+    if (onDelta) onDelta(delta, content);
+  });
 
   try {
     for (;;) {
@@ -233,9 +227,12 @@ async function streamChatOnce(opts) {
       const lines = buffer.split('\n');
       buffer = lines.pop() || '';
 
+      let eventName = '';
       for (const rawLine of lines) {
         const line = rawLine.trim();
         if (!line || line.startsWith(':')) continue;
+        // Anthropic 用 event: 行标记事件类型，OpenAI/Gemini 忽略它
+        if (line.startsWith('event:')) { eventName = line.slice(6).trim(); continue; }
         if (!line.startsWith('data:')) continue;
 
         const payload = line.slice(5).trim();
@@ -248,20 +245,8 @@ async function streamChatOnce(opts) {
           continue;
         }
 
-        if (json.usage) usage = json.usage;
-
-        const choice = json.choices?.[0];
-        if (!choice) continue;
-        if (choice.finish_reason) finishReason = choice.finish_reason;
-
-        const delta = choice.delta || {};
-
-        if (delta.content) {
-          content += delta.content;
-          if (onDelta) onDelta(delta.content, content);
-        }
-
-        if (delta.tool_calls) accumulateToolCalls(toolAcc, delta.tool_calls);
+        parser.onEvent(json, eventName);
+        eventName = '';
       }
     }
   } finally {
@@ -270,12 +255,16 @@ async function streamChatOnce(opts) {
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
 
+  const parsed = parser.finish();
   return {
-    content,
-    toolCalls: finalizeToolCalls(toolAcc),
-    usage,
-    finishReason,
+    content: parsed.content,
+    toolCalls: finalizeToolCalls(parsed.toolCalls),
+    usage: parsed.usage,
+    finishReason: parsed.finishReason,
   };
 }
 
-module.exports = { streamChat, LLMError, MAX_RETRIES };
+module.exports = {
+  streamChat, LLMError, MAX_RETRIES,
+  PROTOCOLS, protocolAdapter,
+};
