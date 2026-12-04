@@ -1,6 +1,6 @@
 {
   "name": "personal-agent",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Open-source autonomous AI agent — uncensored, personal, CLI-based",
   "main": "src/cli.js",
   "bin": {
@@ -11,6 +11,7 @@
     "start": "node src/cli.js",
     "dev": "node src/cli.js",
     "demo": "node demo.js",
+    "build:exe": "node scripts/build-exe.js",
     "test": "node test.js",
     "test:v12": "node test-v12.js",
     "test:v121": "node test-v121.js",
@@ -19,11 +20,16 @@
     "test:v124": "node test-v124.js",
     "test:v125": "node test-v125.js",
     "test:v131": "node test-v131.js",
+    "test:v132": "node test-v132.js",
     "test:plugins": "node test-plugins.js",
     "test:mcp": "node test-mcp.js",
     "test:security": "node test-security.js",
     "test:e2e": "node test-e2e.js",
     "test:native": "node test-native-e2e.js"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "postject": "^1.0.0-alpha.6"
+  }
 }

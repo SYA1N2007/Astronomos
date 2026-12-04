@@ -39,6 +39,22 @@ npm start
 
 Then type your instruction at the `>` prompt. The agent will read, modify, execute, and report.
 
+### Other ways to launch
+
+```bash
+node src/cli.js                 # same as npm start
+npm link && astronomos          # global command (needs Node installed)
+npm run build:exe               # build a standalone Windows exe
+```
+
+`npm run build:exe` produces `dist/astronomos.exe` (~83 MB) using esbuild plus Node's built-in Single Executable Applications. **No Node installation needed on the target machine** — copy the exe anywhere and double-click it. Windows SmartScreen may warn on first run because the binary is unsigned.
+
+Notes for the exe:
+
+- The workspace defaults to the directory containing the exe; use `-C <dir>` to override
+- Provider configuration still lives in `~/.astronomos/`, shared with the Node version
+- The exe runs the same TUI, including tabs, the slash palette and the model picker
+
 ### Connect to a different provider
 
 ```bash
@@ -138,7 +154,7 @@ New env vars:
 | `AGENT_COMPACT_THRESHOLD` | `0.75` | Trigger compaction at this fraction of the budget |
 | `AGENT_COMPACT_KEEP` | `6` | Recent messages kept verbatim after compaction |
 
-Test suites: `npm test`, `npm run test:v12`, `npm run test:v121`, `npm run test:v122`, `npm run test:v123`, `npm run test:v124`, `npm run test:v125`, `npm run test:v131`, `npm run test:plugins`, `npm run test:mcp`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`.
+Test suites: `npm test`, `npm run test:v12`, `npm run test:v121`, `npm run test:v122`, `npm run test:v123`, `npm run test:v124`, `npm run test:v125`, `npm run test:v131`, `npm run test:v132`, `npm run test:plugins`, `npm run test:mcp`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`.
 
 ## Permissions, Attachments & Command Palette
 

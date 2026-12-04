@@ -47,7 +47,7 @@ class App {
     this.renderTimer = null;
     this.spinnerTimer = null;
 
-    this.attachments = [];   // 待发送附件 { path, content, bytes, truncated }
+    // 附件存在每个 Session 里，通过 getter 映射到当前会话
     this.palette = null;     // 斜杠面板 { entries, index }
     this.paletteDismissed = false;
 
@@ -76,12 +76,20 @@ class App {
   get agent() { return this.active.agent; }
   get busy() { return this.active.busy; }
   set busy(v) { this.active.busy = v; }
+  get attachments() { return this.active.attachments; }
+  set attachments(v) { this.active.attachments = v; }
 
   /** 切到另一个会话。各自的状态都存在 Session 里，不需要搬运。 */
   _activate(session) {
     if (!session) return;
     this.activeId = session.id;
     this.stickToBottom = session.stickToBottom;
+    // 每个会话可以用不同模型，切回来要同步标题栏和状态栏
+    const info = session.agent.getModelInfo?.();
+    if (info) {
+      this.header.model = info.model;
+      this.state.header.model = info.model;
+    }
     this._refreshPalette();
     this._schedule();
   }
@@ -113,9 +121,7 @@ class App {
     this.sessions.splice(idx, 1);
     try { s.agent.closeMCP?.(); } catch { /* ignore */ }
     if (this.activeId === s.id) {
-      const next = this.sessions[Math.max(0, idx - 1)];
-      this.activeId = next.id;
-      this.stickToBottom = next.stickToBottom;
+      this._activate(this.sessions[Math.max(0, idx - 1)]);
     }
     this._refreshPalette();
     this._schedule();
@@ -181,12 +187,12 @@ class App {
     try {
       if (process.stdin.isTTY) process.stdin.setRawMode(false);
     } catch { /* ignore */ }
-    for (const s of this.sessions) {
-      try { s.agent.closeMCP?.(); } catch { /* ignore */ }
-    }
   }
 
-  _quit() {
+  async _quit() {
+    for (const s of this.sessions) {
+      try { await s.agent.closeMCP?.(); } catch { /* ignore */ }
+    }
     this._cleanup();
     process.exit(0);
   }
@@ -915,14 +921,6 @@ class App {
         this._welcome(s);
         this._pushInfo('上下文已重置');
         break;
-
-      case 'model': {
-        if (!arg) { this._pushInfo(`当前模型：${this.header.model || '未设置'}`); this._pushInfo('用法：/model <模型名>'); break; }
-        this.header.model = arg;
-        this.state.header.model = arg;
-        this._pushInfo(`模型切换为 ${arg}（只影响界面显示）`);
-        break;
-      }
 
       case 'skill': {
         const skills = a.listSkills();

@@ -117,6 +117,13 @@ function main() {
   // 不传时沿用 AGENT_ALLOW_SHELL 的默认值（关闭）。
   if (args.shell !== undefined) agent.setShellMode(args.shell);
 
+  // 显式 --url / --key 要真的生效，不能被用户级 provider 配置盖掉。
+  // --model 写进会话状态而不是硬覆盖，用户随后 /model 切换才不会被它压住。
+  if (args.url || args.key !== undefined) {
+    agent.connectionOverride = { url: args.url, apiKey: args.key };
+  }
+  if (args.model) agent.modelName = args.model;
+
   // 恢复上次对话。--fresh 可跳过。
   if (!args.fresh) {
     const { restored, dropped } = agent.restoreSession();

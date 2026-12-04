@@ -40,6 +40,8 @@ class Session {
     this.scroll = 0;
     this.stickToBottom = true;
     this.currentGroup = null;
+    // 待发送附件属于会话：切走再切回来不该把文件带到别的任务
+    this.attachments = [];
   }
 
   setTitleFrom(text) {

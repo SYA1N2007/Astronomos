@@ -182,8 +182,7 @@ class ProviderStore {
 
     const creds = readJson(this.credentialFile) || {};
     delete creds[id];
-    if (Object.keys(creds).length) writeJson(this.credentialFile, creds);
-    else { try { fs.unlinkSync(this.credentialFile); } catch { /* ignore */ } }
+    this._writeCredentials(creds);
 
     if (this.data.active === id) {
       this.data.active = this.data.providers[0]?.id || '';
@@ -195,15 +194,33 @@ class ProviderStore {
   // ------------------------------------------------------------ 密钥 / 连接
 
   _storeKey(provider, key) {
-    if (!key) return;
+    const creds = readJson(this.credentialFile) || {};
+    if (!key) {
+      // 显式清空：连旧明文一起删，避免密钥幽灵
+      if (creds[provider.id]) {
+        delete creds[provider.id];
+        this._writeCredentials(creds);
+      }
+      return;
+    }
     if (key.startsWith('env:')) {
       provider.keyEnv = key.slice(4);
+      // 切到 env: 后旧的明文必须清掉，否则仍会被 resolveApiKey 读到
+      if (creds[provider.id]) {
+        delete creds[provider.id];
+        this._writeCredentials(creds);
+      }
       return;
     }
     // 明文密钥只进凭据文件
-    const creds = readJson(this.credentialFile) || {};
+    provider.keyEnv = '';
     creds[provider.id] = key;
-    writeJson(this.credentialFile, creds);
+    this._writeCredentials(creds);
+  }
+
+  _writeCredentials(creds) {
+    if (Object.keys(creds).length) writeJson(this.credentialFile, creds);
+    else { try { fs.unlinkSync(this.credentialFile); } catch { /* 不存在 */ } }
   }
 
   resolveApiKey(provider = this.getActive()) {

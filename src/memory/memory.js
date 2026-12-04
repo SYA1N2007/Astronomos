@@ -53,7 +53,7 @@ class MemoryManager {
     });
     // Keep last 100 messages per session
     if (this.shortTerm.get(sessionId).length > 100) {
-      this.shortTerm.get(sessionId) = this.shortTerm.get(sessionId).slice(-100);
+      this.shortTerm.set(sessionId, this.shortTerm.get(sessionId).slice(-100));
     }
     this.saveShortTerm();
   }

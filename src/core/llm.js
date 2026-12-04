@@ -179,10 +179,11 @@ async function streamChatOnce(opts) {
   if (contentType.includes('application/json')) {
     clearTimeout(timer);
     const data = await resp.json();
+    // parseJson 内部会对每个 text block 调一次 emit，这里不能再补一次，
+    // 否则整段正文会出现两遍。
     const parsed = adapter.parseJson(data, (delta) => {
       if (onDelta) onDelta(delta, delta);
     });
-    if (parsed.content && onDelta) onDelta(parsed.content, parsed.content);
 
     return {
       content: parsed.content,

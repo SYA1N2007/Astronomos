@@ -579,16 +579,36 @@ class Agent extends EventEmitter {
 
   /** 当前会话实际用于请求的 provider + model */
   connection() {
+    // CLI 显式 --url / --key / --model 优先级最高
+    if (this.connectionOverride) {
+      const o = this.connectionOverride;
+      return {
+        providerId: 'cli',
+        providerName: 'CLI',
+        protocol: 'openai-chat',
+        url: o.url || this.config.llmUrl,
+        apiKey: o.apiKey !== undefined ? o.apiKey : (this.config.llmApiKey || ''),
+        headers: {},
+        model: this.modelName || o.model || this.config.model,
+        models: o.model ? [o.model] : [],
+      };
+    }
+
     // 只有用户真的写过 providers.json 才以它为准。否则不能让 store 里
     // 自动生成的 legacy 默认项盖掉调用方传入的 config.llmUrl / model。
     const configured = this.providerId
       && this.providers.configFile
       && fs.existsSync(this.providers.configFile);
     if (configured) {
-      return this.providers.connection({
-        providerId: this.providerId,
-        model: this.modelName,
-      });
+      // 另一会话可能删掉了这个 provider；静默回退，别让整轮请求炸掉
+      const p = this.providers.get(this.providerId);
+      if (p && p.enabled !== false) {
+        return this.providers.connection({
+          providerId: this.providerId,
+          model: this.modelName,
+        });
+      }
+      this.providerId = null;
     }
     // 没有配置 provider 时退回旧环境变量，保持兼容
     return {
