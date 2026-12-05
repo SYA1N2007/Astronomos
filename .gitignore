@@ -5,3 +5,7 @@ data/
 .DS_Store
 dist/
 .sea-test/
+.astronomos/snapshots/
+
+# 从 electron.exe 里抠出来做视觉对比用的参考图，不是项目资源
+.electron-ref.png

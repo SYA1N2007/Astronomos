@@ -314,12 +314,19 @@ class App {
       if (s.id === this.activeId) this._schedule();
     });
 
-    a.on('tool:end', ({ id, ok, duration, preview }) => {
+    a.on('tool:end', ({ id, ok, duration, preview, result }) => {
       const block = s.toolBlocks.get(id);
       if (block) {
         block.status = ok ? 'ok' : 'err';
         block.duration = duration;
         block.preview = preview || '';
+      }
+      // 并行会话改到同一个文件时提醒一句，避免互相覆盖
+      if (result?.conflict) {
+        this._pushInfo(
+          `⚠ 会话 #${result.conflict.sessionId} ${result.conflict.minutesAgo} 分钟前也改过这个文件，可用 /undo 撤回本次`,
+          s,
+        );
       }
       if (s.id === this.activeId) this._schedule();
     });
@@ -670,7 +677,7 @@ class App {
     switch (cmd) {
       case 'help':
         this._pushInfo('/help  命令列表　/model [名称]  选模型　/provider  模型提供商管理　/theme [名称]  切换主题');
-        this._pushInfo('/clear  清屏　/reset  重置上下文　/exit  退出');
+        this._pushInfo('/undo [n]  撤销文件写入　/clear  清屏　/reset  重置上下文　/exit  退出');
         this._pushInfo('/access [full|workspace]  权限模式　/shell [on|off]  shell 模式');
         this._pushInfo('/add <路径>  添加文件　/files  查看附件　/drop  清空附件');
         this._pushInfo('/skill [名称]  激活技能　/skill add <目录>  安装　/skill rm <名称>  删除');
@@ -825,6 +832,20 @@ class App {
         }
         this._pushInfo('/provider catalog | add <id> | custom <id> <url> | use <id> | rm <id>');
         this._pushInfo('/provider key <id> <密钥|env:VAR> | models <id> [a,b] | edit <id> <JSON>');
+        break;
+      }
+
+      // -------------------------------------------------- 撤销
+      case 'undo': {
+        const n = Math.max(1, parseInt(arg, 10) || 1);
+        const depth = a.undoDepth();
+        if (!depth) { this._pushInfo('这个会话没有可撤销的文件改动'); break; }
+        const r = a.undo(n);
+        for (const item of r.results) {
+          const verb = item.action === 'restored' ? '已还原' : item.action === 'deleted' ? '已删除' : '失败';
+          this._pushInfo(`${verb} ${item.path}${item.error ? '（' + item.error + '）' : ''}`);
+        }
+        this._pushInfo(`剩余可撤销 ${r.remaining} 步`);
         break;
       }
 

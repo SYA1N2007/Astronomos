@@ -1,8 +1,8 @@
 {
   "name": "personal-agent",
-  "version": "1.4.1",
-  "description": "Open-source autonomous AI agent — uncensored, personal, CLI-based",
-  "main": "src/cli.js",
+  "version": "1.4.2",
+  "description": "Open-source autonomous AI agent — CLI and desktop GUI",
+  "main": "src/gui/main.js",
   "bin": {
     "personal-agent": "src/cli.js",
     "astronomos": "src/cli.js"
@@ -11,7 +11,10 @@
     "start": "node src/cli.js",
     "dev": "node src/cli.js",
     "demo": "node demo.js",
+    "gui": "electron src/gui/main.js",
     "build:exe": "node scripts/build-exe.js",
+    "build:icon": "electron scripts/make-icon.js",
+    "build:gui": "electron-builder --win --x64",
     "test": "node test.js",
     "test:v12": "node test-v12.js",
     "test:v121": "node test-v121.js",
@@ -21,15 +24,56 @@
     "test:v125": "node test-v125.js",
     "test:v131": "node test-v131.js",
     "test:v132": "node test-v132.js",
+    "test:v133": "node test-v133.js",
     "test:plugins": "node test-plugins.js",
     "test:mcp": "node test-mcp.js",
     "test:security": "node test-security.js",
     "test:e2e": "node test-e2e.js",
-    "test:native": "node test-native-e2e.js"
+    "test:native": "node test-native-e2e.js",
+    "test:v134": "node test-v134.js"
   },
   "license": "MIT",
   "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
     "postject": "^1.0.0-alpha.6"
+  },
+  "build": {
+    "appId": "com.astronomos.desktop",
+    "productName": "Astronomos",
+    "files": [
+      "src/gui/**/*",
+      "src/core/**/*",
+      "src/config/**/*",
+      "src/llm/**/*",
+      "src/memory/**/*",
+      "src/plugins/**/*",
+      "src/prompts/**/*",
+      "src/providers/**/*",
+      "src/safety/**/*",
+      "src/security/**/*",
+      "src/tools/**/*",
+      "build/icon.ico",
+      "build/icons/*.png",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
   }
 }

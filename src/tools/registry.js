@@ -17,6 +17,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const { unifiedDiff } = require('../safety/snapshots');
 
 const { loadPolicy } = require('../security/policy');
 const {
@@ -146,10 +147,44 @@ function spawnAsync(command, args, options, cap) {
 }
 
 class ToolRegistry {
-  constructor(policy) {
+  constructor(policy, options = {}) {
     this.policy = policy || loadPolicy();
     this.tools = new Map();
+    // 写盘前快照（撤销用）与可选的人工审批钩子
+    this.snapshots = options.snapshots || null;
+    this.guard = options.guard || null;
     this._registerDefaults();
+  }
+
+  setSnapshots(store) { this.snapshots = store; }
+  setGuard(fn) { this.guard = fn; }
+
+  /**
+   * 写盘统一入口：冲突检测 → 审批 → 快照 → 落盘。
+   * 返回 { conflict, diff } 供上层展示。
+   */
+  async _commitWrite({ absPath, before, after, existed, tool }) {
+    const conflict = this.snapshots?.detectConflict(absPath) || null;
+
+    if (this.guard && existed) {
+      const verdict = await this.guard({
+        tool,
+        path: displayPath(absPath, this.policy),
+        absPath,
+        before: before ?? '',
+        after,
+        diff: unifiedDiff(before ?? '', after),
+        conflict,
+      });
+      if (verdict === false) {
+        return { ok: false, denied: true, error: '用户拒绝了这次写入' };
+      }
+    }
+
+    const snapshotId = this.snapshots?.record({ absPath, before, existed, tool }) ?? null;
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    fs.writeFileSync(absPath, after, 'utf-8');
+    return { ok: true, snapshotId, conflict };
   }
 
   _registerDefaults() {
@@ -211,7 +246,7 @@ class ToolRegistry {
     };
   }
 
-  _editFile(params) {
+  async _editFile(params) {
     const userPath = params.path || params.filePath;
     if (!userPath) return { ok: false, error: 'path is required' };
 
@@ -247,7 +282,11 @@ class ToolRegistry {
       return { ok: false, error: '编辑后文件超过大小上限' };
     }
 
-    fs.writeFileSync(abs, result.content, 'utf-8');
+    const commit = await this._commitWrite({
+      absPath: abs, before, after: result.content, existed: true, tool: 'edit_file',
+    });
+    if (!commit.ok) return commit;
+
     const diff = summarizeDiff(before, result.content);
 
     return {
@@ -256,10 +295,12 @@ class ToolRegistry {
       applied: result.applied,
       added: diff.added,
       removed: diff.removed,
+      snapshotId: commit.snapshotId,
+      ...(commit.conflict ? { conflict: commit.conflict } : {}),
     };
   }
 
-  _writeFile(params) {
+  async _writeFile(params) {
     const userPath = params.path || params.filePath;
     if (!userPath || params.content === undefined) {
       return { ok: false, error: 'path and content required' };
@@ -286,8 +327,21 @@ class ToolRegistry {
       throw new SecurityError('目标目录受保护');
     }
 
-    fs.writeFileSync(abs, content, 'utf-8');
-    return { ok: true, path: displayPath(abs, this.policy), bytes };
+    const existed = fs.existsSync(abs);
+    const before = existed ? fs.readFileSync(abs, 'utf-8') : '';
+
+    const commit = await this._commitWrite({
+      absPath: abs, before, after: content, existed, tool: 'write_file',
+    });
+    if (!commit.ok) return commit;
+
+    return {
+      ok: true,
+      path: displayPath(abs, this.policy),
+      bytes,
+      snapshotId: commit.snapshotId,
+      ...(commit.conflict ? { conflict: commit.conflict } : {}),
+    };
   }
 
   _listDir(params) {

@@ -37,12 +37,13 @@ const { compactHistory, shouldCompact } = require('./compaction');
 const { COMPACTION_SYSTEM_PROMPT } = require('../prompts/compaction');
 const { buildSystemPrompt } = require('../prompts/system');
 const { loadAll, parseFrontmatter } = require('../plugins/loader');
-const { MCPClient } = require('../plugins/mcp');
+const mcpPool = require('../plugins/mcp-pool');
 const { applyPermissionMode, setShellEnabled, loadPolicy, PERMISSION_MODES } = require('../security/policy');
 const { resolveSafePath, displayPath } = require('../security/path');
 const fs = require('fs');
 const path = require('path');
 const { ProviderStore } = require('../providers/store');
+const { SnapshotStore } = require('../safety/snapshots');
 
 // ---------------------------------------------------------------- 文本协议（降级用）
 
@@ -206,9 +207,15 @@ class Agent extends EventEmitter {
     this.memory = new MemoryManager(this.config.memoryDir || './data');
     // 沙箱根必须和插件目录用同一个 workspaceRoot，否则 config 里指定了
     // 工作区、工具却还在 cwd 里读写——两边会静默不一致。
-    this.tools = new ToolRegistry(loadPolicy(
+    const policy = loadPolicy(
       this.config.workspaceRoot ? { workspaceRoot: path.resolve(this.config.workspaceRoot) } : {},
-    ));
+    );
+    // 每个会话一份快照栈，撤销只影响自己改过的文件
+    this.snapshots = new SnapshotStore({
+      root: policy.workspaceRoot,
+      sessionId: options.sessionId || this.config.sessionId || 'default',
+    });
+    this.tools = new ToolRegistry(policy, { snapshots: this.snapshots });
     this.history = [];
     this.abortCtrl = null;
     this.busy = false;
@@ -223,11 +230,12 @@ class Agent extends EventEmitter {
     this.providers = options.providers || new ProviderStore({ dir: this.config.providerDir });
     this.providerId = this.providers.getActiveId() || null;
     this.modelName = this.config.model;
+    this.writeGuard = null;
 
     // 加载本地插件
     this.skills = [];
     this.pluginErrors = [];
-    this.mcpClients = [];
+    this.mcpKeys = [];
     this._loadPlugins();
     // MCP is async; fire and forget. Tools register when ready.
     this._loadMCP().catch((err) => {
@@ -408,16 +416,11 @@ class Agent extends EventEmitter {
 
     for (const srv of servers) {
       try {
-        const client = new MCPClient({
-          command: srv.command,
-          args: srv.args || [],
-          env: srv.env,
-          timeoutMs: srv.timeoutMs || 30000,
-        });
-        await client.connect();
-        this.mcpClients.push(client);
+        // 走全局连接池：同一个 server 配置在所有会话间共享一份进程
+        const { key, client, tools } = await mcpPool.acquire(srv);
+        this.mcpKeys.push(key);
 
-        for (const tool of client.tools) {
+        for (const tool of tools) {
           // Bind the client so the wrapper can call it
           const clientRef = client;
           const toolName = tool.name;
@@ -427,7 +430,7 @@ class Agent extends EventEmitter {
         }
 
         this.emit('info', {
-          text: `MCP 已连接：${srv.command} (${client.tools.length} 个工具)`,
+          text: `MCP 已连接：${srv.command} (${tools.length} 个工具)`,
         });
       } catch (err) {
         this.pluginErrors.push(`MCP ${srv.command}: ${err.message}`);
@@ -438,10 +441,9 @@ class Agent extends EventEmitter {
 
   /** Close all MCP connections. Call on shutdown. */
   async closeMCP() {
-    for (const client of this.mcpClients) {
-      try { await client.close(); } catch { /* ignore */ }
-    }
-    this.mcpClients = [];
+    // 只归还引用；池子里还有其他会话在用的话，进程会继续留着
+    for (const key of this.mcpKeys) mcpPool.release(key);
+    this.mcpKeys = [];
   }
 
   /**
@@ -623,9 +625,46 @@ class Agent extends EventEmitter {
     };
   }
 
+  // ---------------------------------------------------------- 撤销 / 审批
+
+  /** 撤销本会话最近 N 次文件写入 */
+  undo(steps = 1) {
+    const r = this.snapshots.undo(steps);
+    if (r.undone > 0) {
+      this.emit('undo', r);
+      // 文件内容变了，历史里对文件的描述可能已过期，提示上层重新读
+      this.emit('info', {
+        text: `已撤销 ${r.undone} 次写入：${r.results.map((x) => path.basename(x.path)).join('、')}`,
+      });
+    }
+    return r;
+  }
+
+  /** 剩余可撤销步数 */
+  undoDepth() {
+    return this.snapshots.list().length;
+  }
+
+  /**
+   * 写盘前审批钩子。传 null 表示不审批（CLI 默认）。
+   * GUI 会注册一个弹窗确认的异步函数。
+   */
+  setWriteGuard(fn) {
+    this.writeGuard = fn || null;
+    this.tools.setGuard(fn || null);
+  }
+
   getModelInfo() {
     const c = this.connection();
-    return { providerId: c.providerId, providerName: c.providerName, model: c.model, protocol: c.protocol };
+    return {
+      providerId: c.providerId,
+      providerName: c.providerName,
+      model: c.model,
+      protocol: c.protocol,
+      url: c.url,
+      // 没有任何 provider 配置、走环境变量兜底时，界面要提示用户去配置
+      legacy: c.providerId === 'legacy',
+    };
   }
 
   /** 切换当前会话的提供商；不带 model 时用该 provider 的首个模型 */

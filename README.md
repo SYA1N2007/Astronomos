@@ -42,10 +42,78 @@ Then type your instruction at the `>` prompt. The agent will read, modify, execu
 ### Other ways to launch
 
 ```bash
-node src/cli.js                 # same as npm start
+node src/cli.js                 # terminal TUI
 npm link && astronomos          # global command (needs Node installed)
-npm run build:exe               # build a standalone Windows exe
+npm run build:exe               # build a standalone Windows CLI exe
+npm run gui                     # desktop GUI (Electron)
+npm run build:gui               # build Windows GUI installer (NSIS) + win-unpacked
 ```
+
+### Desktop GUI
+
+The GUI wraps the same Agent core in a clickable Electron window — no terminal needed.
+
+```bash
+npm install
+npm run gui
+```
+
+- Left sidebar: new / switch / close sessions, each running independently, with a title filter (`Ctrl+K`)
+- Message area: markdown with syntax-highlighted code blocks (copy button per block), plus collapsible step groups (`执行工具 N 次`, `已思考`, `终端命令`)
+- Streaming stays incremental — only the last message is repainted, and the view only auto-scrolls when you're already at the bottom. Scroll up and a `回到最新` button appears instead of yanking you down
+- Composer: Enter to send, Shift+Enter for a newline, model picker at bottom right
+- Top bar: one-click permission mode and shell mode toggles
+- Settings: add / configure / switch providers from the built-in catalog or a custom URL
+- Empty state offers three starter prompts that drop into the composer, editable before sending
+
+Shortcuts: `Ctrl+N` new session · `Ctrl+K` search sessions · `Ctrl+,` settings · `Esc` close dialogs
+
+The app icon is pickable under Settings → 通用: **星轨** (default, monochrome concentric arcs), 星光, 浑仪, 星盘, 轨道. Switching updates the window and taskbar icon immediately. The icon baked into the `.exe` and the installer is chosen at build time:
+
+```bash
+npm run build:icon -- --variant=armillary   # regenerate build/icon.ico
+npm run build:gui                            # then repackage
+```
+
+Adding a new icon means adding one entry to `src/gui/icon-variants.js` — the build script and the settings panel both read from that file.
+
+Window size, position and maximized state are remembered across launches. MCP servers are connected once per configuration and shared by every session, so opening ten sessions doesn't spawn ten copies of each server.
+
+`npm run build:gui` produces two artifacts in `dist/`, both from the same app bundle:
+
+| Artifact | Size | Use it when |
+|---|---|---|
+| `Astronomos Setup <ver>.exe` | ~117 MB | You want a normal install — Start Menu and desktop shortcut, uninstaller registered |
+| `win-unpacked/` | ~343 MB | You want it portable. The folder is self-contained: run `win-unpacked\Astronomos.exe` directly, no install, nothing written to the registry |
+
+Neither is code-signed, so SmartScreen will warn on first run. Settings and session history live in `%APPDATA%\personal-agent` for both — deleting that folder resets the app.
+
+The GUI ships with four themes (default deep-space gold, starlight blue, night, light), switchable under Settings → 通用. The choice is remembered per machine.
+
+Permission mode and shell mode belong to **each session**, not to the app. Switching sessions in the sidebar switches the top-bar buttons with it.
+
+### Undo and Write Approval
+
+Every write is snapshotted before it lands, so a bad edit is recoverable without git.
+
+- **CLI:** `/undo` reverts the last write, `/undo 3` reverts the last three
+- **GUI:** the 撤销 button in the composer bar, with a remaining-steps counter
+
+Snapshots live in `.astronomos/snapshots/<session>/` and are session-scoped: undoing in one task never touches another task's files. The directory is gitignored.
+
+In the GUI, editing an existing file shows a diff first and waits for approval. Creating a new file does not prompt — there is nothing to overwrite. Turn the prompt off in **Settings → 通用 → 写入前确认**; snapshots still happen, so undo keeps working.
+
+### Parallel Session Conflicts
+
+Because tasks run in parallel, two sessions can touch the same file. When a session writes a file another session changed in the last 10 minutes, the write is flagged in the step list (GUI) or with a warning line (CLI), and the approval dialog calls it out before you accept.
+
+### Uninstalling
+
+- Installed via NSIS: use **Settings → Uninstall** in the GUI, or Windows Settings / Control Panel. The NSIS uninstaller removes shortcuts and registry entries.
+- Portable unpacked build: run `powershell -ExecutionPolicy Bypass -File scripts/uninstall.ps1`, or just delete the program folder.
+
+Both paths keep `~/.astronomos/` — your provider configuration and credentials survive an uninstall.
+
 
 `npm run build:exe` produces `dist/astronomos.exe` (~83 MB) using esbuild plus Node's built-in Single Executable Applications. **No Node installation needed on the target machine** — copy the exe anywhere and double-click it. Windows SmartScreen may warn on first run because the binary is unsigned.
 
@@ -154,7 +222,7 @@ New env vars:
 | `AGENT_COMPACT_THRESHOLD` | `0.75` | Trigger compaction at this fraction of the budget |
 | `AGENT_COMPACT_KEEP` | `6` | Recent messages kept verbatim after compaction |
 
-Test suites: `npm test`, `npm run test:v12`, `npm run test:v121`, `npm run test:v122`, `npm run test:v123`, `npm run test:v124`, `npm run test:v125`, `npm run test:v131`, `npm run test:v132`, `npm run test:plugins`, `npm run test:mcp`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`.
+Test suites: `npm test`, `npm run test:v12`, `npm run test:v121`, `npm run test:v122`, `npm run test:v123`, `npm run test:v124`, `npm run test:v125`, `npm run test:v131`, `npm run test:v132`, `npm run test:v133`, `npm run test:plugins`, `npm run test:mcp`, `npm run test:security`, `npm run test:e2e`, `npm run test:native`.
 
 ## Permissions, Attachments & Command Palette
 

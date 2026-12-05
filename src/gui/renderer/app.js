@@ -1,0 +1,914 @@
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[c]));
+
+// 统一用内联 SVG，不用 emoji 当图标（跨系统渲染不一致）
+const SVG = (body, cls = 'ico') =>
+  `<svg class="${cls}" viewBox="0 0 16 16" aria-hidden="true">${body}</svg>`;
+
+const ICON = {
+  close: SVG('<path d="M4 4l8 8M12 4l-8 8"/>'),
+  check: SVG('<path d="M3 8.5l3.2 3.2L13 5"/>'),
+  cross: SVG('<path d="M4 4l8 8M12 4l-8 8"/>'),
+  running: SVG('<circle cx="8" cy="8" r="5.4" stroke-dasharray="7 4"/>'),
+  caret: SVG('<path d="M4 6l4 4 4-4"/>'),
+  spark: '<svg viewBox="0 0 16 16" width="46" height="46" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"><path d="M8 1.2l1.9 5.1 5.1 1.9-5.1 1.9L8 14.8l-1.9-5.1L1 8l5.1-1.9z"/></svg>',
+  sparkSmall: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 1.6l1.7 4.7 4.7 1.7-4.7 1.7L8 14.4l-1.7-4.7L1.6 8l4.7-1.7z"/></svg>',
+  doc: SVG('<path d="M4 2.5h5l3 3v8H4z"/><path d="M9 2.5v3h3"/>'),
+  play: SVG('<path d="M5.6 3.4l7 4.6-7 4.6z"/>'),
+  search: SVG('<circle cx="7.2" cy="7.2" r="4"/><path d="M10.2 10.2l3.3 3.3"/>'),
+};
+
+// 空状态下的起步卡片：点一下把指令填进输入框，不直接发，
+// 留给用户改措辞的余地。文案要具体到能立刻跑起来。
+const STARTERS = [
+  { icon: 'doc', title: '先摸清这个项目', desc: '读 README 和入口文件，说清技术栈和启动方式',
+    prompt: '读一遍 README 和入口文件，告诉我这个项目是做什么的、技术栈是什么、怎么启动。' },
+  { icon: 'play', title: '跑测试，修掉失败的', desc: '定位失败用例的根因，而不是改断言',
+    prompt: '跑一遍项目的测试，把失败的用例逐个定位根因并修好，修完再跑一遍确认。' },
+  { icon: 'search', title: '审查最近的改动', desc: '看 git 最近的提交里有没有 bug 或安全问题',
+    prompt: '看看 git 最近的几次提交改了什么，审查其中可能存在的 bug、边界条件和安全问题。' },
+];
+
+let sessions = [];
+let activeId = null;
+let modelInfo = null;
+let showSteps = true;
+let sending = false;
+let searchTerm = '';
+
+// 每个会话一条独立消息缓冲。后台会话的事件也写进来，
+// 切回来时按缓冲重建，不会丢流式输出或历史。
+// item: { kind:'user'|'assistant'|'info'|'error'|'group', text, count, steps:[{text,status}] }
+const buffers = new Map();
+
+function buf(id = activeId) {
+  if (!buffers.has(id)) buffers.set(id, []);
+  return buffers.get(id);
+}
+
+// ---------------------------------------------------------------- 滚动
+
+/**
+ * 用户往上翻看历史时不能抢视线：只有本来就在底部附近才自动跟随。
+ * 判断留 90px 余量，避免"差几像素就判定为离开"。
+ */
+function isNearBottom(slack = 90) {
+  const box = $('messages');
+  return box.scrollHeight - box.scrollTop - box.clientHeight < slack;
+}
+
+function scrollBottom(smooth = false) {
+  const box = $('messages');
+  box.scrollTo({ top: box.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+}
+
+function updateJumpButton() {
+  const box = $('messages');
+  const btn = $('jump-bottom');
+  const away = box.scrollHeight - box.scrollTop - box.clientHeight > 160;
+  btn.hidden = !away;
+  if (away) {
+    // 输入区高度会随配置横幅和换行变化，直接量出来，别写死
+    const wrap = document.querySelector('.composer-wrap');
+    btn.style.bottom = `${(wrap?.offsetHeight || 130) + 10}px`;
+  }
+}
+
+// ---------------------------------------------------------------- 渲染
+
+function emptyStateEl() {
+  const el = document.createElement('div');
+  el.className = 'empty-state';
+  el.innerHTML = `
+    <div class="empty-logo" aria-hidden="true">${ICON.spark}</div>
+    <h1>输入指令开始</h1>
+    <p>Agent 会自己读文件、跑命令、验证结果。</p>
+    <div class="starter-grid">
+      ${STARTERS.map((s) => `
+        <button class="starter" data-prompt="${esc(s.prompt)}">
+          <span class="starter-ico">${ICON[s.icon]}</span>
+          <span class="starter-title">${esc(s.title)}</span>
+          <span class="starter-desc">${esc(s.desc)}</span>
+        </button>`).join('')}
+    </div>`;
+  el.querySelectorAll('.starter').forEach((b) => {
+    b.addEventListener('click', () => {
+      const input = $('input');
+      input.value = b.dataset.prompt || '';
+      input.focus();
+      // 光标落到末尾，方便直接接着改
+      input.setSelectionRange(input.value.length, input.value.length);
+    });
+  });
+  return el;
+}
+
+/** 把一条 item 变成 DOM 节点。返回 null 表示当前设置下不显示。 */
+function buildItemEl(item) {
+  if (item.kind === 'user') {
+    const el = document.createElement('div');
+    el.className = 'msg user';
+    const body = document.createElement('div');
+    body.className = 'body';
+    const pre = document.createElement('pre');
+    pre.textContent = item.text;          // 用户输入按纯文本显示，不解析 markdown
+    body.appendChild(pre);
+    el.innerHTML = '<div class="avatar">你</div>';
+    el.appendChild(body);
+    return el;
+  }
+
+  if (item.kind === 'assistant') {
+    const el = document.createElement('div');
+    el.className = 'msg assistant';
+    el.innerHTML = `<div class="avatar">${ICON.sparkSmall}</div>`;
+    const body = document.createElement('div');
+    body.className = 'body md';
+    body.innerHTML = MD.render(item.text);
+    el.appendChild(body);
+    return el;
+  }
+
+  if (item.kind === 'thinking') {
+    const el = document.createElement('div');
+    el.className = 'thinking-row';
+    el.innerHTML = `<span class="icon">${ICON.check}</span><span></span>`;
+    el.lastElementChild.textContent = item.text;
+    return el;
+  }
+
+  if (item.kind === 'info' || item.kind === 'error') {
+    const el = document.createElement('div');
+    el.className = item.kind === 'error' ? 'error-msg' : 'info-msg';
+    el.textContent = item.text;
+    return el;
+  }
+
+  if (item.kind === 'group') {
+    if (!showSteps) return null;
+    const el = document.createElement('div');
+    el.className = 'step-group';
+    const collapsed = !!item.collapsed;
+    el.innerHTML = `
+      <button class="step-head" aria-expanded="${!collapsed}">
+        <span class="caret">${ICON.caret}</span>
+        <span>执行工具 ${item.count} 次</span>
+      </button>
+      <div class="step-body"${collapsed ? ' hidden' : ''}></div>`;
+    const body = el.querySelector('.step-body');
+    for (const s of item.steps) {
+      const row = document.createElement('div');
+      row.className = `step ${s.status}`;
+      row.innerHTML = `<span class="icon">${s.status === 'running' ? ICON.running
+        : s.status === 'err' ? ICON.cross : ICON.check}</span><span></span>`;
+      row.lastElementChild.textContent = s.text;
+      body.appendChild(row);
+    }
+    if (collapsed) el.querySelector('.caret').style.transform = 'rotate(-90deg)';
+    el.querySelector('.step-head').addEventListener('click', (e) => {
+      item.collapsed = !item.collapsed;
+      body.hidden = item.collapsed;
+      e.currentTarget.setAttribute('aria-expanded', String(!item.collapsed));
+      el.querySelector('.caret').style.transform = item.collapsed ? 'rotate(-90deg)' : '';
+    });
+    return el;
+  }
+
+  return null;
+}
+
+/** 全量重建。切会话、切换步骤显示、结构变化时用。 */
+function rebuild({ toBottom = false } = {}) {
+  const box = $('messages');
+  // innerHTML='' 会把滚动位置清零，所以先记下来再决定恢复到哪
+  const prevTop = box.scrollTop;
+  const stick = isNearBottom();
+  const items = buf();
+  box.innerHTML = '';
+  if (!items.length) {
+    box.appendChild(emptyStateEl());
+    updateJumpButton();
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const item of items) {
+    const el = buildItemEl(item);
+    if (el) frag.appendChild(el);
+  }
+  box.appendChild(frag);
+  if (toBottom || stick) scrollBottom();
+  else box.scrollTop = prevTop;
+  updateJumpButton();
+}
+
+/** 只在末尾追加一条，不动已有节点。 */
+function appendItem(item) {
+  const box = $('messages');
+  const stick = isNearBottom();
+  const empty = box.querySelector('.empty-state');
+  if (empty) empty.remove();
+  const el = buildItemEl(item);
+  if (el) box.appendChild(el);
+  if (stick) scrollBottom();
+  updateJumpButton();
+}
+
+/**
+ * 只重画最后一条。流式输出走这条路径——
+ * 原来每个 delta 都 innerHTML='' 重建整段对话，长会话会明显卡顿。
+ */
+function patchLastItem() {
+  const box = $('messages');
+  const items = buf();
+  const last = items[items.length - 1];
+  if (!last) return;
+  const stick = isNearBottom();
+  const el = buildItemEl(last);
+  const old = box.lastElementChild;
+  if (old && !old.classList.contains('empty-state')) {
+    if (el) old.replaceWith(el);
+    else old.remove();
+  } else if (el) {
+    if (old) old.remove();
+    box.appendChild(el);
+  }
+  if (stick) scrollBottom();
+  updateJumpButton();
+}
+
+// 一帧最多重画一次，避免高频 delta 把主线程占满
+let patchQueued = false;
+function schedulePatch() {
+  if (patchQueued) return;
+  patchQueued = true;
+  requestAnimationFrame(() => { patchQueued = false; patchLastItem(); });
+}
+
+function pushItem(id, item) {
+  buf(id).push(item);
+  if (id === activeId) appendItem(item);
+}
+
+function renderSessions() {
+  const q = searchTerm.trim().toLowerCase();
+  const list = q ? sessions.filter((s) => String(s.title).toLowerCase().includes(q)) : sessions;
+  const box = $('session-list');
+
+  if (!list.length) {
+    box.innerHTML = q
+      ? `<p class="session-empty">没有匹配「${esc(searchTerm.trim())}」的会话</p>`
+      : '';
+    return;
+  }
+
+  box.innerHTML = list.map((s) => `
+    <div class="session-item ${s.id === activeId ? 'active' : ''}" data-id="${s.id}">
+      ${s.busy ? '<span class="busy-dot"></span>' : '<span class="dot-slot"></span>'}
+      <span class="title">${esc(s.title)}${s.messages ? `<span class="msg-count">${s.messages}</span>` : ''}</span>
+      <button class="close" data-close="${s.id}" title="关闭会话" aria-label="关闭会话 ${esc(s.title)}">${ICON.close}</button>
+    </div>`).join('');
+
+  box.querySelectorAll('.session-item').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      if (e.target.dataset.close) return;
+      switchSession(Number(el.dataset.id));
+    });
+  });
+  box.querySelectorAll('[data-close]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const id = Number(btn.dataset.close);
+      const r = await astro.sessionClose(id);
+      if (!r.ok) return UI.toast(r.error, 'err');
+      buffers.delete(id);
+      sessions = r.list;
+      if (!sessions.some((s) => s.id === activeId)) activeId = sessions[0].id;
+      await loadSession();
+    });
+  });
+}
+
+function compactArgs(args) {
+  if (!args || typeof args !== 'object') return String(args || '').slice(0, 50);
+  const v = args.path || args.pattern || args.dir || args.command || JSON.stringify(args);
+  return String(v).slice(0, 60);
+}
+
+// ---------------------------------------------------------------- 顶部状态
+
+function paintMode(s) {
+  const full = s?.permission === 'full';
+  // 只改文本节点，别覆盖整个按钮——那会把里面的 SVG 一起抹掉
+  $('perm-label').textContent = full ? '完全访问' : '仅工作区';
+  $('perm-btn').classList.toggle('danger', full);
+  $('perm-btn').title = full ? '当前：完全访问，点击切回仅工作区' : '当前：仅工作区，点击切到完全访问';
+  const shellOn = !!s?.shell;
+  $('shell-label').textContent = shellOn ? 'shell 开' : 'shell 关';
+  $('shell-btn').classList.toggle('on', shellOn);
+  $('shell-btn').title = shellOn ? '当前：shell 开，点击关闭' : '当前：shell 关，点击开启';
+}
+
+function updateTopbar() {
+  const s = sessions.find((x) => x.id === activeId);
+  $('session-title').textContent = s?.title || '新会话';
+  $('status-dot').classList.toggle('busy', !!s?.busy);
+  $('send-btn').disabled = !!s?.busy || sending;
+  $('send-label').textContent = s?.busy || sending ? '运行中' : '发送';
+  paintMode(s);
+}
+
+function applyModelInfo(info) {
+  if (!info) return;
+  modelInfo = info;
+  $('model-label').textContent = `${info.providerName} / ${info.model}`;
+  // 没有配置任何 provider 时，明确提示而不是让用户撞 404
+  $('setup-banner').hidden = !info.legacy;
+  if (info.legacy) {
+    $('setup-endpoint').textContent =
+      `${info.url || ''} · 模型 ${info.model}（环境变量兜底，很可能不可用）`;
+  }
+}
+
+async function refreshModel() {
+  applyModelInfo(await astro.modelInfo(activeId));
+  await refreshUndo();
+}
+
+async function refreshUndo() {
+  const depth = await astro.undoDepth(activeId);
+  $('undo-btn').disabled = !depth;
+  $('undo-label').textContent = depth ? `撤销 ${depth}` : '撤销';
+  $('undo-btn').title = depth ? `撤销最近一次文件写入（共 ${depth} 步）` : '没有可撤销的写入';
+}
+
+async function loadSessions() {
+  sessions = await astro.sessionList();
+  if (!activeId || !sessions.some((s) => s.id === activeId)) activeId = sessions[0]?.id ?? null;
+  renderSessions();
+}
+
+async function loadSession() {
+  await loadSessions();
+  // 缓冲为空时从主进程的 history 恢复（重启后、或刚切到新会话）
+  if (!buf().length) {
+    const history = await astro.sessionHistory(activeId);
+    for (const m of history) {
+      buf().push({ kind: m.role, text: m.text });
+    }
+  }
+  rebuild({ toBottom: true });
+  updateTopbar();
+  await refreshModel();
+}
+
+async function switchSession(id) {
+  activeId = id;
+  await loadSession();
+  $('input').focus();
+}
+
+// ---------------------------------------------------------------- 写入审批
+
+let pendingApproval = null;
+
+function renderDiff(text) {
+  // 每行按首字符着色，其他内容一律当纯文本
+  return String(text || '')
+    .split('\n')
+    .map((line) => {
+      const cls = line.startsWith('+') ? 'add' : line.startsWith('-') ? 'del' : 'ctx';
+      return `<span class="ln ${cls}">${esc(line) || ' '}</span>`;
+    })
+    .join('');
+}
+
+function showApproval(p) {
+  pendingApproval = p.id;
+  $('approval-path').textContent = `${p.tool === 'write_file' ? '整文件写入' : '片段修改'} → ${p.path}`;
+  const conflict = p.conflict;
+  $('approval-conflict').hidden = !conflict;
+  if (conflict) {
+    $('approval-conflict').textContent =
+      `⚠ 会话「${conflict.sessionId}」${conflict.minutesAgo} 分钟前也改过这个文件，继续写入会覆盖它的改动。`;
+  }
+  $('approval-diff').innerHTML = renderDiff(p.diff?.text || '');
+  $('approval-mask').hidden = false;
+  $('approval-allow').focus();
+}
+
+function closeApproval(approved) {
+  if (pendingApproval !== null) {
+    astro.approve(pendingApproval, approved);
+    pendingApproval = null;
+  }
+  $('approval-mask').hidden = true;
+}
+
+$('approval-allow').addEventListener('click', () => closeApproval(true));
+$('approval-deny').addEventListener('click', () => closeApproval(false));
+document.addEventListener('keydown', (e) => {
+  if ($('approval-mask').hidden) return;
+  if (e.key === 'Escape') { e.preventDefault(); closeApproval(false); }
+  if (e.key === 'Enter' && document.activeElement?.id !== 'approval-deny') {
+    e.preventDefault();
+    closeApproval(true);
+  }
+});
+
+astro.onEvent(({ type, sessionId, payload }) => {
+  const sid = sessionId;
+  const isActive = sid === activeId;
+
+  // 审批请求不受当前会话限制：否则切到别的会话会把 agent 卡死
+  if (type === 'approval:request') {
+    showApproval(payload);
+    return;
+  }
+
+  switch (type) {
+    case 'assistant:start':
+      pushItem(sid, { kind: 'assistant', text: '' });
+      break;
+    case 'assistant:delta': {
+      // text 是累积全文，直接赋值；用 delta 累加会三角叠加
+      const items = buf(sid);
+      const last = items[items.length - 1];
+      if (last?.kind === 'assistant') {
+        last.text = payload.text || '';
+        if (isActive) schedulePatch();
+      }
+      break;
+    }
+    case 'assistant:rewrite': {
+      const items = buf(sid);
+      const last = items[items.length - 1];
+      if (last?.kind === 'assistant') {
+        last.text = '';
+        if (isActive) schedulePatch();
+      }
+      break;
+    }
+    case 'assistant:end': {
+      const items = buf(sid);
+      const last = items[items.length - 1];
+      if (last?.kind === 'assistant') {
+        last.text = payload.text || last.text;
+        const dropped = !last.text;
+        if (dropped) items.pop();          // 纯工具轮次，删掉空气泡
+        if (isActive) { if (dropped) rebuild(); else schedulePatch(); }
+      }
+      break;
+    }
+    case 'thinking':
+      if (showSteps) pushItem(sid, { kind: 'thinking', text: `已思考 · ${payload.text || ''}` });
+      break;
+    case 'tools:batch':
+      if (showSteps) pushItem(sid, { kind: 'group', count: payload.count, steps: [] });
+      break;
+    case 'tool:start': {
+      const groups = buf(sid).filter((x) => x.kind === 'group');
+      const g = groups[groups.length - 1];
+      const args = payload.args || {};
+      const label = payload.name === 'exec_command'
+        ? `终端命令 · ${args.command || ''}`
+        : `${payload.name} · ${compactArgs(args)}`;
+      if (g) {
+        g.steps.push({ text: label, status: 'running' });
+        if (isActive) schedulePatch();
+      }
+      break;
+    }
+    case 'tool:end': {
+      const groups = buf(sid).filter((x) => x.kind === 'group');
+      const g = groups[groups.length - 1];
+      if (g?.steps.length) {
+        const step = g.steps[g.steps.length - 1];
+        step.status = payload.ok ? 'ok' : 'err';
+        step.text += `　${payload.duration ?? 0}ms`;
+        // 并行会话撞到同一个文件时标出来
+        const c = payload.result?.conflict;
+        if (c) step.text += `　⚠ 会话 #${c.sessionId} ${c.minutesAgo} 分钟前也改过`;
+        if (isActive) schedulePatch();
+      }
+      refreshUndo();
+      break;
+    }
+    case 'info': pushItem(sid, { kind: 'info', text: payload.text }); break;
+    case 'error': {
+      const msg = payload.message || payload.text || '未知错误';
+      // 出错时 assistant:end 不会来，空气泡会留在界面上
+      const items = buf(sid);
+      const last = items[items.length - 1];
+      if (last?.kind === 'assistant' && !last.text) items.pop();
+
+      let hint = '';
+      if (/404|not[_\s-]?found/i.test(msg) && /model/i.test(msg)) {
+        hint = '　—　当前模型在这个端点不存在。点右下角换模型，或「去配置」添加一个提供商。';
+      } else if (/401|403|unauthor|api[_\s-]?key/i.test(msg)) {
+        hint = '　—　鉴权失败。检查设置里这个提供商的密钥。';
+      } else if (/fetch failed|ECONNREFUSED|ENOTFOUND/i.test(msg)) {
+        hint = '　—　连不上端点。确认地址和网络，或换一个提供商。';
+      }
+      pushItem(sid, { kind: 'error', text: msg + hint });
+      break;
+    }
+    case 'done': {
+      const s = sessions.find((x) => x.id === sid);
+      if (s) s.busy = false;
+      sending = false;
+      if (isActive) { updateTopbar(); refreshUndo(); }
+      renderSessions();
+      break;
+    }
+    case 'session:updated': {
+      const s = sessions.find((x) => x.id === sid);
+      if (s) Object.assign(s, payload);
+      if (isActive) updateTopbar();
+      renderSessions();
+      break;
+    }
+    case 'modelchange': {
+      const s = sessions.find((x) => x.id === sid);
+      if (s) s.model = payload;
+      if (isActive) applyModelInfo(payload);
+      break;
+    }
+    case 'permission': {
+      const s = sessions.find((x) => x.id === sid);
+      if (s) s.permission = payload.mode;
+      if (isActive) paintMode(sessions.find((x) => x.id === activeId));
+      break;
+    }
+    case 'shellmode': {
+      const s = sessions.find((x) => x.id === sid);
+      if (s) s.shell = !!payload.enabled;
+      if (isActive) paintMode(sessions.find((x) => x.id === activeId));
+      break;
+    }
+  }
+});
+
+// ---------------------------------------------------------------- 消息区交互
+
+$('messages').addEventListener('scroll', updateJumpButton, { passive: true });
+$('jump-bottom').addEventListener('click', () => scrollBottom(true));
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // file:// 下偶尔拿不到 clipboard 权限，退回老办法
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;top:-1000px;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch { return false; }
+  }
+}
+
+$('messages').addEventListener('click', async (e) => {
+  const copyBtn = e.target.closest('[data-copy]');
+  if (copyBtn) {
+    const code = copyBtn.closest('.code-block')?.querySelector('code');
+    if (!code) return;
+    const ok = await copyText(code.textContent);
+    copyBtn.textContent = ok ? '已复制' : '复制失败';
+    setTimeout(() => { copyBtn.textContent = '复制'; }, 1400);
+    return;
+  }
+  // 链接一律交给系统浏览器，别在应用窗口里跳走
+  const link = e.target.closest('a[href^="http"]');
+  if (link) {
+    e.preventDefault();
+    astro.openExternal(link.href);
+  }
+});
+
+// ---------------------------------------------------------------- 输入
+
+async function send() {
+  const input = $('input');
+  const text = input.value.trim();
+  if (!text || sending) return;
+  // 本地立即上锁，不等异步的 busy 事件，避免连点产生多余气泡
+  sending = true;
+  updateTopbar();
+  input.value = '';
+  pushItem(activeId, { kind: 'user', text });
+  const r = await astro.send(activeId, text);
+  sending = false;
+  if (!r.ok) pushItem(activeId, { kind: 'error', text: `发送失败：${r.error}` });
+  await loadSessions();
+  updateTopbar();
+}
+
+async function newSession() {
+  const r = await astro.sessionNew();
+  if (!r.ok) return UI.toast(r.error, 'err');
+  activeId = r.id;
+  searchTerm = '';
+  $('session-search').value = '';
+  $('search-clear').hidden = true;
+  await loadSession();
+  $('input').focus();
+}
+
+$('send-btn').addEventListener('click', send);
+$('input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+$('new-session').addEventListener('click', newSession);
+$('perm-btn').addEventListener('click', async () => {
+  const s = sessions.find((x) => x.id === activeId);
+  const mode = s?.permission === 'full' ? 'workspace' : 'full';
+  await astro.setPermission(activeId, mode);
+  await loadSessions();
+  paintMode(sessions.find((x) => x.id === activeId));
+});
+$('shell-btn').addEventListener('click', async () => {
+  const s = sessions.find((x) => x.id === activeId);
+  await astro.setShell(activeId, !s?.shell);
+  await loadSessions();
+  paintMode(sessions.find((x) => x.id === activeId));
+});
+
+// ---------------------------------------------------------------- 会话搜索
+
+$('session-search').addEventListener('input', (e) => {
+  searchTerm = e.target.value;
+  $('search-clear').hidden = !searchTerm;
+  renderSessions();
+});
+$('session-search').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    e.target.value = '';
+    searchTerm = '';
+    $('search-clear').hidden = true;
+    renderSessions();
+    e.target.blur();
+  }
+  // 回车跳到第一条匹配的会话
+  if (e.key === 'Enter') {
+    const first = $('session-list').querySelector('.session-item');
+    if (first) switchSession(Number(first.dataset.id));
+  }
+});
+$('search-clear').addEventListener('click', () => {
+  $('session-search').value = '';
+  searchTerm = '';
+  $('search-clear').hidden = true;
+  renderSessions();
+  $('session-search').focus();
+});
+
+// ---------------------------------------------------------------- 模型弹层
+
+$('model-btn').addEventListener('click', async (e) => {
+  e.stopPropagation();
+  const pop = $('model-popover');
+  pop.hidden = !pop.hidden;
+  if (!pop.hidden) {
+    const models = await astro.modelList(activeId);
+    $('model-options').innerHTML = models.length
+      ? models.map((m) => `<button class="popover-option ${m === modelInfo?.model ? 'active' : ''}" data-model="${esc(m)}">${esc(m)}</button>`).join('')
+      : '<div class="muted" style="padding:8px">模型目录为空，可在下方输入 ID</div>';
+    $('model-options').querySelectorAll('[data-model]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        await astro.modelSet(activeId, b.dataset.model);
+        pop.hidden = true;
+      });
+    });
+  }
+});
+$('provider-apply').addEventListener('click', async () => {
+  const id = $('provider-select').value.trim();
+  if (!id) return;
+  const r = await astro.providerUse(activeId, id);
+  if (!r.ok) UI.toast(r.error, 'err');
+  else { $('model-popover').hidden = true; await refreshModel(); }
+});
+document.addEventListener('click', (e) => {
+  if (!$('model-popover').contains(e.target) && e.target !== $('model-btn')) $('model-popover').hidden = true;
+});
+
+// ---------------------------------------------------------------- 设置
+
+async function openSettings() {
+  $('settings-mask').hidden = false;
+  await loadProviders();
+  const catalog = await astro.providerCatalog();
+  $('catalog-select').innerHTML = catalog.map((p) =>
+    `<option value="${esc(p.id)}">${esc(p.name)} — ${esc(p.protocol)}</option>`).join('');
+}
+async function loadProviders() {
+  const list = await astro.providerList();
+  $('provider-list').innerHTML = list.length ? list.map((p) => `
+    <div class="provider-card ${p.active ? 'active' : ''}" data-id="${esc(p.id)}">
+      <div class="info"><div class="name">${esc(p.name)} ${p.active ? '<span class="muted">· 当前</span>' : ''}</div>
+      <div class="desc">${esc(p.id)} · ${esc(p.protocol)} · ${p.modelCount} 个模型</div></div>
+      <button class="use-btn">使用</button><button class="key-btn">设密钥</button><button class="del-btn">删除</button>
+    </div>`).join('')
+    : '<p class="muted">还没有配置任何提供商。用下面的目录添加一个。</p>';
+
+  $('provider-list').querySelectorAll('.provider-card').forEach((card) => {
+    const id = card.dataset.id;
+    card.querySelector('.use-btn').addEventListener('click', async () => {
+      const r = await astro.providerUse(activeId, id);
+      if (!r.ok) UI.toast(r.error, 'err');
+      await loadProviders(); await refreshModel();
+    });
+    card.querySelector('.key-btn').addEventListener('click', async () => {
+      const key = await UI.prompt({
+        title: '设置密钥',
+        text: `提供商 ${id}。可以填明文，也可以写 env:变量名 从环境变量读。`,
+        placeholder: 'sk-... 或 env:OPENAI_API_KEY',
+      });
+      if (key === null) return;
+      const r = await astro.providerUpdate(id, { key });
+      if (!r.ok) return UI.toast(r.error, 'err');
+      setMsg('密钥已更新。明文只存 ~/.astronomos/credentials.json');
+    });
+    card.querySelector('.del-btn').addEventListener('click', async () => {
+      const ok = await UI.confirm({
+        title: '删除提供商',
+        text: `确定删除 ${id}？用它跑过的会话需要重新选提供商。`,
+        okText: '删除', danger: true,
+      });
+      if (!ok) return;
+      const r = await astro.providerRemove(id);
+      if (!r.ok) UI.toast(r.error, 'err');
+      await loadProviders();
+    });
+  });
+}
+function setMsg(text) { $('settings-msg').textContent = text; }
+
+$('open-settings').addEventListener('click', openSettings);
+$('setup-open').addEventListener('click', openSettings);
+$('close-settings').addEventListener('click', () => { $('settings-mask').hidden = true; });
+$('settings-mask').addEventListener('click', (e) => {
+  if (e.target === $('settings-mask')) $('settings-mask').hidden = true;
+});
+document.querySelectorAll('.modal-tabs .tab').forEach((tab) => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.modal-tabs .tab').forEach((t) => t.classList.remove('active'));
+    tab.classList.add('active');
+    for (const name of ['providers', 'general']) $(`tab-${name}`).hidden = name !== tab.dataset.tab;
+  });
+});
+$('add-from-catalog').addEventListener('click', async () => {
+  const wasLegacy = !!modelInfo?.legacy;
+  const r = await astro.providerAdd(null, $('catalog-select').value);
+  if (!r.ok) return setMsg(`添加失败：${r.error}`);
+
+  // 之前没有任何配置时，直接把新加的启用，少一步点击
+  if (wasLegacy) {
+    await astro.providerUse(activeId, r.provider.id);
+    await refreshModel();
+    setMsg(`已添加并启用 ${r.provider.id}。还需要点「设密钥」填 API Key 才能用。`);
+  } else {
+    setMsg(`已添加 ${r.provider.id}。用「设密钥」配置鉴权，再点「使用」。`);
+  }
+  await loadProviders();
+});
+$('add-custom').addEventListener('click', async () => {
+  const spec = {
+    id: $('custom-id').value.trim(), name: $('custom-id').value.trim(),
+    url: $('custom-url').value.trim(), protocol: $('custom-protocol').value,
+  };
+  const r = await astro.providerAdd(spec);
+  if (!r.ok) return setMsg(`添加失败：${r.error}`);
+  setMsg(`已创建 ${spec.id}。继续配置密钥和模型目录。`);
+  $('custom-id').value = ''; $('custom-url').value = '';
+  await loadProviders();
+});
+$('show-steps').addEventListener('change', (e) => { showSteps = e.target.checked; rebuild(); });
+
+$('undo-btn').addEventListener('click', async () => {
+  const r = await astro.undo(activeId);
+  if (!r.ok) return;
+  const names = r.results.map((x) => x.path.split(/[\\/]/).pop()).join('、');
+  pushItem(activeId, { kind: 'info', text: `已撤销：${names}（${r.results[0]?.action === 'deleted' ? '删除新建文件' : '还原原内容'}）` });
+  await refreshUndo();
+});
+
+$('auto-approve').addEventListener('change', async (e) => {
+  await astro.setSettings({ autoApprove: e.target.checked });
+});
+
+// ---------------------------------------------------------------- 主题
+
+const THEMES = ['starlight', 'starlight-blue', 'night', 'light'];
+
+function applyTheme(name) {
+  const theme = THEMES.includes(name) ? name : 'starlight';
+  document.documentElement.dataset.theme = theme;
+  document.querySelectorAll('#theme-picker .theme-opt').forEach((btn) => {
+    const on = btn.dataset.theme === theme;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-checked', String(on));
+  });
+}
+
+document.querySelectorAll('#theme-picker .theme-opt').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    applyTheme(btn.dataset.theme);
+    await astro.setSettings({ theme: btn.dataset.theme });
+  });
+});
+
+// ---------------------------------------------------------------- 图标
+
+// 变体清单来自 ../icon-variants.js，构建脚本用的是同一份数据，
+// 所以这里加选项不需要改两处。
+function paintBrandMark(key) {
+  const svg = $('brand-mark');
+  const v = (window.ICON_VARIANTS || {})[key];
+  if (!svg || !v) return;
+  // 标题栏只有 15px，用简化版；完整版在这个尺寸会糊成一坨
+  svg.innerHTML = v.simpleGlyph || v.glyph;
+}
+
+function renderIconPicker(current) {
+  const box = $('icon-picker');
+  if (!box) return;
+  const variants = window.ICON_VARIANTS || {};
+  box.innerHTML = Object.entries(variants).map(([key, v]) => `
+    <button class="icon-opt ${key === current ? 'active' : ''}" data-icon="${esc(key)}"
+      role="radio" aria-checked="${key === current}"
+      title="${esc(v.name)} · ${esc(v.hint)}">
+      <span class="icon-sw" style="background:${v.bg};color:${v.fg};border-radius:${v.radius || '11px'}">
+        <svg viewBox="0 0 16 16" aria-hidden="true">${v.glyph}</svg>
+      </span>
+      <span class="icon-name">${esc(v.name)}</span>
+    </button>`).join('');
+
+  box.querySelectorAll('.icon-opt').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      box.querySelectorAll('.icon-opt').forEach((b) => {
+        const on = b === btn;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-checked', String(on));
+      });
+      paintBrandMark(btn.dataset.icon);
+      await astro.setSettings({ icon: btn.dataset.icon });
+    });
+  });
+}
+
+$('uninstall-btn').addEventListener('click', async () => {
+  const info = await astro.uninstallInfo();
+  if (!info.available) {
+    setMsg(`未检测到卸载器（${info.path}）。如果是免安装便携版，直接删除程序目录即可。`);
+    return;
+  }
+  const ok = await UI.confirm({
+    title: '卸载 Astronomos',
+    text: '将启动系统卸载程序。~/.astronomos 里的模型配置会被保留。',
+    okText: '继续卸载', danger: true,
+  });
+  if (!ok) return;
+  const r = await astro.uninstall();
+  if (!r.ok) UI.toast(r.error, 'err');
+});
+
+// ---------------------------------------------------------------- 快捷键
+
+document.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey)) return;
+  const k = e.key.toLowerCase();
+  if (k === 'n') { e.preventDefault(); newSession(); }
+  else if (k === ',') { e.preventDefault(); openSettings(); }
+  else if (k === 'k') {
+    e.preventDefault();
+    const box = $('session-search');
+    box.focus();
+    box.select();
+  }
+});
+
+// ---------------------------------------------------------------- 启动
+
+(async function init() {
+  const [settings, info] = await Promise.all([astro.getSettings(), astro.appInfo()]);
+  applyTheme(settings.theme);
+  paintBrandMark(settings.icon || 'trails');
+  renderIconPicker(settings.icon || 'trails');
+  $('auto-approve').checked = !settings.autoApprove;
+  if (info?.version) {
+    $('version-tag').textContent = `v${info.version}`;
+    document.title = `Astronomos ${info.version}`;
+  }
+  await loadSession();
+  $('input').focus();
+})();

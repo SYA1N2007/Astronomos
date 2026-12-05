@@ -18,6 +18,7 @@ const COMMANDS = [
   { name: 'shell', desc: 'shell 模式开关：允许管道 / 重定向' },
   { name: 'steps', desc: '折叠 / 展开工具步骤分组' },
   { name: 'provider', desc: '模型提供商：列表 / 添加 / 切换 / 删除' },
+  { name: 'undo', desc: '撤销本会话最近的文件写入' },
   { name: 'add', desc: '添加文件到上下文', usage: '<路径>' },
   { name: 'files', desc: '查看已添加的附件' },
   { name: 'drop', desc: '清除所有附件' },

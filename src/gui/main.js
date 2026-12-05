@@ -1,0 +1,491 @@
+'use strict';
+
+/**
+ * Electron 主进程：把 Agent 核心包成可点击的桌面应用。
+ * LLM / 工具 / 会话逻辑都在主进程，渲染进程只负责画界面。
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { app, BrowserWindow, ipcMain, shell, dialog, nativeTheme, Menu, screen, nativeImage } = require('electron');
+
+const { Agent } = require('../core/agent');
+const { ProviderStore } = require('../providers/store');
+const { CATALOG } = require('../providers/catalog');
+const { GuiSessionStore } = require('./session-store');
+
+const store = new ProviderStore();
+const sessions = new Map();
+let win = null;
+
+// app.getPath('userData') 在 ready 之前拿到的是 ...\Electron（默认名），
+// 会把设置和会话写到错误目录。所以这些都延迟到 ready 之后再解析。
+let sessionStore = null;
+let settingsFile = null;
+
+function userData() { return app.getPath('userData'); }
+function settingsPath() {
+  if (!settingsFile) settingsFile = path.join(userData(), 'settings.json');
+  return settingsFile;
+}
+
+// ---------------------------------------------------------------- 设置
+
+function readSettings() {
+  try { return JSON.parse(fs.readFileSync(settingsPath(), 'utf-8')) || {}; }
+  catch { return {}; }
+}
+function writeSettings(next) {
+  try {
+    fs.mkdirSync(path.dirname(settingsPath()), { recursive: true });
+    fs.writeFileSync(settingsPath(), JSON.stringify(next, null, 2), 'utf-8');
+  } catch { /* 设置写不进去不致命 */ }
+}
+let appSettings = { autoApprove: false, theme: 'starlight', icon: 'trails' };
+
+// ---------------------------------------------------------------- 图标
+
+const ICON_VARIANTS = require('./icon-variants');
+
+/** 某个变体在磁盘上的 128px PNG；没有就退回星光那张 */
+function iconPathFor(name) {
+  const dir = path.join(__dirname, '..', '..', 'build', 'icons');
+  const wanted = path.join(dir, `${name}.png`);
+  if (fs.existsSync(wanted)) return wanted;
+  const fallback = path.join(dir, 'star.png');
+  return fs.existsSync(fallback) ? fallback : null;
+}
+
+/**
+ * 换窗口图标。注意这只影响运行中的窗口和任务栏按钮，
+ * exe 文件本身和安装包的图标是构建时用 build/icon.ico 烧进去的，
+ * 要换得跑 `npm run build:icon -- --variant=xxx` 再重新打包。
+ */
+function applyIcon(name) {
+  if (!win || win.isDestroyed()) return;
+  const p = iconPathFor(name || appSettings.icon);
+  if (!p) return;
+  try {
+    const img = nativeImage.createFromPath(p);
+    if (!img.isEmpty()) win.setIcon(img);
+  } catch { /* 换不动就算了，别影响主流程 */ }
+}
+
+// 原生标题栏跟着主题走，否则白天模式配黑标题栏、夜间配白标题栏都很割裂
+function applyNativeTheme(theme) {
+  nativeTheme.themeSource = theme === 'light' ? 'light' : 'dark';
+}
+
+// 自绘标题栏时，窗口按钮由系统绘制在这条色带上，颜色必须跟主题一致
+const TITLEBAR_COLORS = {
+  starlight: { color: '#0B1220', symbolColor: '#E8EEF9' },
+  'starlight-blue': { color: '#08101D', symbolColor: '#E6F0FA' },
+  night: { color: '#141418', symbolColor: '#E2E2E8' },
+  light: { color: '#FFFFFF', symbolColor: '#1B2230' },
+};
+
+function applyTitleBar(theme) {
+  if (!win || win.isDestroyed()) return;
+  const c = TITLEBAR_COLORS[theme] || TITLEBAR_COLORS.starlight;
+  try {
+    win.setTitleBarOverlay({ color: c.color, symbolColor: c.symbolColor, height: 38 });
+  } catch { /* 旧平台不支持就保持默认 */ }
+}
+
+// ---------------------------------------------------------------- 窗口状态
+
+const DEFAULT_BOUNDS = { width: 1180, height: 780 };
+
+/** 保存的坐标可能来自已经拔掉的显示器，落在屏幕外就退回默认值 */
+function safeBounds(saved) {
+  if (!saved || !Number.isFinite(saved.width) || !Number.isFinite(saved.height)) {
+    return { ...DEFAULT_BOUNDS };
+  }
+  const width = Math.max(860, Math.round(saved.width));
+  const height = Math.max(560, Math.round(saved.height));
+  if (!Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return { width, height };
+
+  // 只要窗口标题栏还能落在某块屏幕里就认为可用
+  const visible = screen.getAllDisplays().some((d) => {
+    const a = d.workArea;
+    return saved.x + width > a.x + 40 && saved.x < a.x + a.width - 40
+        && saved.y + 40 > a.y && saved.y < a.y + a.height - 40;
+  });
+  return visible
+    ? { x: Math.round(saved.x), y: Math.round(saved.y), width, height }
+    : { width, height };
+}
+
+let saveBoundsTimer = null;
+function rememberBounds() {
+  if (!win || win.isDestroyed() || win.isMinimized()) return;
+  const maximized = win.isMaximized();
+  // 最大化时 getContentBounds 给的是铺满屏幕的尺寸，不是"还原后"的尺寸，
+  // 所以这时候保留上一次存下来的值，别把正常尺寸覆盖成屏幕尺寸。
+  const b = maximized ? appSettings.window?.bounds : win.getContentBounds();
+  if (!b) return;
+  appSettings = { ...appSettings, window: { bounds: b, maximized } };
+  writeSettings(appSettings);
+}
+function rememberBoundsSoon() {
+  clearTimeout(saveBoundsTimer);
+  saveBoundsTimer = setTimeout(rememberBounds, 400);
+}
+
+// 等待用户确认的写入请求：id -> resolve
+const pendingApprovals = new Map();
+let approvalSeq = 0;
+
+function emit(type, sessionId, payload) {
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('agent:event', { type, sessionId, payload: payload || {} });
+  }
+}
+
+function bind(sessionId, agent) {
+  const updated = () => {
+    const rec = sessions.get(sessionId);
+    emit('session:updated', sessionId, { title: rec?.title || '', busy: !!rec?.busy });
+  };
+  for (const type of [
+    'assistant:start', 'assistant:delta', 'assistant:end', 'assistant:rewrite',
+    'thinking', 'tools:batch', 'tool:start', 'tool:end',
+    'permission', 'shellmode', 'modelchange', 'info', 'error', 'retry',
+    'context', 'compaction',
+  ]) {
+    agent.on(type, (p) => emit(type, sessionId, p || {}));
+  }
+  agent.on('done', (p) => {
+    const rec = sessions.get(sessionId);
+    if (rec) rec.busy = false;
+    emit('done', sessionId, p || {});
+    updated();
+  });
+}
+
+/** 用一条元数据启动会话，并从它的 memoryDir 恢复历史 */
+function bootSession(entry) {
+  const agent = new Agent({
+    providers: store,
+    config: {
+      memoryDir: entry.memoryDir,
+      workspaceRoot: process.cwd(),
+      enableNativeTools: true,
+      maxContextTokens: 32000,
+    },
+  });
+  // 写盘前确认：默认开启，可在设置里关掉（关掉后仍会留快照，/undo 依然可用）
+  agent.setWriteGuard(async (req) => {
+    if (appSettings.autoApprove) return true;
+    if (!win || win.isDestroyed()) return true;   // 没有界面时不要卡死
+    const id = ++approvalSeq;
+    return await new Promise((resolve) => {
+      pendingApprovals.set(id, resolve);
+      emit('approval:request', entry.id, {
+        id,
+        title: entry.title,
+        tool: req.tool,
+        path: req.path,
+        diff: req.diff,
+        conflict: req.conflict,
+      });
+      // 五分钟没人理就当拒绝，避免 agent 永久挂住
+      setTimeout(() => {
+        if (pendingApprovals.delete(id)) resolve(false);
+      }, 5 * 60 * 1000);
+    });
+  });
+
+  const restored = agent.restoreSession();
+  sessions.set(entry.id, {
+    id: entry.id,
+    agent,
+    title: entry.title,
+    busy: false,
+    restored: restored.restored,
+  });
+  bind(entry.id, agent);
+  return entry.id;
+}
+
+function createSession() {
+  return bootSession(sessionStore.create());
+}
+
+/** 启动时把磁盘上的会话全部拉起来 */
+function restoreAllSessions() {
+  sessionStore.ensureFirst();
+  for (const entry of sessionStore.list()) bootSession(entry);
+}
+
+function sessionList() {
+  // 权限和 shell 是 Agent 实例级的，也就是每会话独立。
+  // 这里必须一并返回，否则界面切换会话时会沿用上一个会话的按钮状态。
+  return [...sessions.values()].map((s) => ({
+    id: s.id,
+    title: s.title,
+    busy: s.busy,
+    messages: s.agent.history.length,
+    model: s.agent.getModelInfo(),
+    permission: s.agent.getPermissionMode(),
+    shell: !!s.agent.getShellMode(),
+  }));
+}
+
+function registerIpc() {
+  ipcMain.handle('session:list', () => sessionList());
+  // GUI 切回会话时重建消息区用。只给展示需要的字段，不暴露整个内部状态。
+  ipcMain.handle('session:history', (_e, id) => {
+    const rec = sessions.get(id);
+    if (!rec) return [];
+    return rec.agent.history
+      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .map((m) => ({ role: m.role, text: String(m.content || '') }))
+      .filter((m) => m.text.trim());
+  });
+  ipcMain.handle('session:new', () => {
+    const id = createSession();
+    return { ok: true, id, list: sessionList() };
+  });
+  ipcMain.handle('session:close', (_e, id) => {
+    const rec = sessions.get(id);
+    if (!rec) return { ok: false, error: '会话不存在' };
+    if (sessions.size <= 1) return { ok: false, error: '至少保留一个会话' };
+    if (rec.busy) rec.agent.abort();
+    rec.agent.closeMCP?.().catch(() => {});
+    sessions.delete(id);
+    sessionStore.remove(id);
+    return { ok: true, list: sessionList() };
+  });
+  ipcMain.handle('session:rename', (_e, { id, title }) => {
+    const rec = sessions.get(id);
+    if (!rec) return { ok: false };
+    rec.title = String(title || rec.title).slice(0, 40);
+    sessionStore.rename(id, rec.title);
+    return { ok: true, list: sessionList() };
+  });
+
+  ipcMain.handle('message:send', async (_e, { id, text }) => {
+    const rec = sessions.get(id);
+    if (!rec) return { ok: false, error: '会话不存在' };
+    if (rec.busy) return { ok: false, error: '这个会话正在运行' };
+    if (!String(text || '').trim()) return { ok: false, error: '空消息' };
+    if (rec.title === '新会话') {
+      rec.title = String(text).replace(/\s+/g, ' ').trim().slice(0, 22);
+      sessionStore.rename(id, rec.title);
+    }
+    rec.busy = true;
+    emit('session:updated', id, { title: rec.title, busy: true });
+    try {
+      await rec.agent.run(String(text));
+      return { ok: true };
+    } catch (err) {
+      emit('error', id, { message: err.message });
+      return { ok: false, error: err.message };
+    } finally {
+      rec.busy = false;
+      emit('session:updated', id, { title: rec.title, busy: false });
+    }
+  });
+  ipcMain.handle('message:abort', (_e, id) => {
+    const rec = sessions.get(id);
+    if (rec?.busy) rec.agent.abort();
+    return { ok: true };
+  });
+
+  ipcMain.handle('model:info', (_e, id) => sessions.get(id)?.agent.getModelInfo() || null);
+  ipcMain.handle('model:models', (_e, id) => sessions.get(id)?.agent.listModels() || []);
+  ipcMain.handle('model:set', (_e, { id, model }) => {
+    try { sessions.get(id)?.agent.useModel(model); return { ok: true }; }
+    catch (err) { return { ok: false, error: err.message }; }
+  });
+  ipcMain.handle('provider:use', (_e, { id, providerId }) => {
+    try { sessions.get(id)?.agent.useProvider(providerId); return { ok: true }; }
+    catch (err) { return { ok: false, error: err.message }; }
+  });
+
+  ipcMain.handle('provider:list', () => store.list());
+  ipcMain.handle('provider:catalog', () => CATALOG);
+  ipcMain.handle('provider:add', (_e, { spec, catalogId }) => {
+    try { return { ok: true, provider: store.add(spec || {}, { catalog: catalogId }) }; }
+    catch (err) { return { ok: false, error: err.message }; }
+  });
+  ipcMain.handle('provider:update', (_e, { id, patch }) => {
+    try { return { ok: true, provider: store.update(id, patch) }; }
+    catch (err) { return { ok: false, error: err.message }; }
+  });
+  ipcMain.handle('provider:remove', (_e, id) => {
+    try {
+      for (const s of sessions.values()) {
+        if (s.agent.providerId === id) s.agent.providerId = null;
+      }
+      return { ok: true, removed: store.remove(id) };
+    } catch (err) { return { ok: false, error: err.message }; }
+  });
+
+  ipcMain.handle('agent:permission', (_e, { id, mode }) => {
+    try { sessions.get(id)?.agent.setPermissionMode(mode); return { ok: true }; }
+    catch (err) { return { ok: false, error: err.message }; }
+  });
+  ipcMain.handle('agent:shell', (_e, { id, enabled }) => {
+    try { sessions.get(id)?.agent.setShellMode(!!enabled); return { ok: true }; }
+    catch (err) { return { ok: false, error: err.message }; }
+  });
+  ipcMain.handle('app:open-external', (_e, url) => shell.openExternal(url));
+  // 版本号只有一个来源：package.json。界面上的 vX.Y.Z 从这里取，不再手写
+  ipcMain.handle('app:info', () => ({
+    version: app.getVersion(),
+    name: app.getName(),
+    electron: process.versions.electron,
+    chrome: process.versions.chrome,
+  }));
+
+  // ---------------------------------------------------------- 撤销 / 审批 / 设置
+  ipcMain.handle('agent:undo', (_e, id) => {
+    const rec = sessions.get(id);
+    if (!rec) return { ok: false, error: '会话不存在' };
+    const r = rec.agent.undo(1);
+    return { ok: r.undone > 0, ...r };
+  });
+  ipcMain.handle('agent:undo-depth', (_e, id) => sessions.get(id)?.agent.undoDepth() ?? 0);
+
+  ipcMain.handle('approval:respond', (_e, { id, approved }) => {
+    const resolve = pendingApprovals.get(id);
+    if (resolve) {
+      pendingApprovals.delete(id);
+      resolve(!!approved);
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('settings:get', () => ({
+    autoApprove: !!appSettings.autoApprove,
+    theme: appSettings.theme || 'starlight',
+    icon: appSettings.icon || 'trails',
+  }));
+  ipcMain.handle('settings:set', (_e, patch) => {
+    appSettings = { ...appSettings, ...patch };
+    writeSettings(appSettings);
+    if (patch && patch.theme) {
+      applyNativeTheme(patch.theme);
+      applyTitleBar(patch.theme);
+    }
+    if (patch && patch.icon) applyIcon(patch.icon);
+    return { ok: true, settings: appSettings };
+  });
+
+  // ---------------------------------------------------------- 卸载
+  // NSIS 安装本身会注册卸载器；这个入口给用户一个明确的「卸载」按钮。
+  // 只读查询 + 调用，不在这里直接删文件，避免误删。
+  const findUninstaller = () => {
+    const dir = path.dirname(process.execPath);
+    const candidates = [
+      path.join(dir, 'Uninstall Astronomos.exe'),
+      path.join(dir, 'uninstall.exe'),
+      path.join(dir, 'Uninstall.exe'),
+    ];
+    return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+  };
+  ipcMain.handle('app:uninstall-info', () => {
+    const uninstaller = findUninstaller();
+    return { available: fs.existsSync(uninstaller), path: uninstaller };
+  });
+  ipcMain.handle('app:uninstall', () => {
+    const uninstaller = findUninstaller();
+    if (!fs.existsSync(uninstaller)) {
+      return { ok: false, error: `找不到卸载器：${uninstaller}。便携版直接删除程序目录即可。` };
+    }
+    // 不加 /S：让用户走 NSIS 自己的确认流程，避免误删
+    require('child_process').spawn(uninstaller, [], { detached: true, stdio: 'ignore' }).unref();
+    return { ok: true };
+  });
+}
+
+function createWindow() {
+  const bar = TITLEBAR_COLORS[appSettings.theme] || TITLEBAR_COLORS.starlight;
+  const saved = appSettings.window || {};
+  const bounds = safeBounds(saved.bounds);
+  // 打包后 exe 已经带图标；开发态要显式指定，否则任务栏是 Electron 默认的原子图
+  const iconPath = iconPathFor(appSettings.icon);
+
+  win = new BrowserWindow({
+    ...bounds,
+    minWidth: 860, minHeight: 560,
+    backgroundColor: bar.color, title: 'Astronomos',
+    ...(iconPath ? { icon: iconPath } : {}),
+    // 隐藏系统标题栏，改用页面内的自绘条；窗口按钮仍由系统绘制在右侧
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: bar.color, symbolColor: bar.symbolColor, height: 38 },
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true, nodeIntegration: false, sandbox: false,
+    },
+  });
+  if (saved.maximized) {
+    win.maximize();
+  } else {
+    // 构造器里的 width/height 会按窗口边框重算一遍，实测每启动一次长 2px。
+    // setContentBounds 是幂等的，用它把尺寸精确钉回去（四个字段必须齐全）。
+    const cur = win.getContentBounds();
+    win.setContentBounds({
+      x: Number.isFinite(bounds.x) ? Math.round(bounds.x) : cur.x,
+      y: Number.isFinite(bounds.y) ? Math.round(bounds.y) : cur.y,
+      width: Math.round(bounds.width),
+      height: Math.round(bounds.height),
+    });
+  }
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  win.on('closed', () => { win = null; });
+  win.on('resize', rememberBoundsSoon);
+  win.on('move', rememberBoundsSoon);
+  win.on('close', rememberBounds);
+
+  // 开发自检：ASTRO_CAPTURE=<png 路径> 启动会把界面截图存下来再退出。
+  // ASTRO_CAPTURE_JS 可以在截图前执行一段脚本，用来把界面切到某个状态（比如打开设置面板）。
+  if (process.env.ASTRO_CAPTURE) {
+    win.webContents.once('did-finish-load', () => {
+      setTimeout(async () => {
+        try {
+          if (process.env.ASTRO_CAPTURE_JS) {
+            await win.webContents.executeJavaScript(process.env.ASTRO_CAPTURE_JS);
+            await new Promise((r) => setTimeout(r, 400));
+          }
+          const img = await win.webContents.capturePage();
+          fs.writeFileSync(process.env.ASTRO_CAPTURE, img.toPNG());
+        } catch { /* 无显示环境下截不到就算了 */ }
+        app.quit();
+      }, 1500);
+    });
+  }
+}
+
+app.whenReady().then(() => {
+  // 默认的 File/Edit/View/Window 菜单对这个应用没用，去掉
+  Menu.setApplicationMenu(null);
+
+  // ready 之后路径才是应用自己的目录
+  appSettings = { autoApprove: false, theme: 'starlight', icon: 'trails', ...readSettings() };
+  sessionStore = new GuiSessionStore(userData());
+
+  applyNativeTheme(appSettings.theme);
+  registerIpc();
+  restoreAllSessions();
+  createWindow();
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+}).catch((err) => {
+  // 起不来就别留个没窗口的后台进程吊在那儿，用户会以为双击没反应
+  console.error('启动失败：', err);
+  try {
+    dialog.showErrorBox('Astronomos 启动失败', String(err && err.stack || err));
+  } catch { /* 连对话框都弹不出来就只能退出 */ }
+  app.exit(1);
+});
+
+app.on('window-all-closed', () => {
+  for (const s of sessions.values()) s.agent.closeMCP?.().catch(() => {});
+  // 会话都归还引用后池子应该已经空了，这里再兜一次底，别留下孤儿进程
+  require('../plugins/mcp-pool').closeAll().catch(() => {});
+  if (process.platform !== 'darwin') app.quit();
+});
