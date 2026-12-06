@@ -270,7 +270,7 @@ function bootSession(entry) {
     maxTotal: 24,
   });
   agent.tools.registerTool('spawn_agent', (params, ctx) =>
-    manager.spawn(params, ctx?.signal));
+    manager.spawn(params, ctx?.signal, ctx?.turn));
   bindSubagents(entry.id, manager);
 
   sessions.set(entry.id, {

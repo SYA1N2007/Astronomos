@@ -62,6 +62,8 @@ class SubAgentManager extends EventEmitter {
       steps: e.steps.slice(-12),
       stepCount: e.steps.length,
       progress: e.progress || '',
+      turnId: e.turnId || '',
+      turnLabel: e.turnLabel || '',
     };
   }
 
@@ -123,7 +125,7 @@ class SubAgentManager extends EventEmitter {
    * @param {{task:string, label?:string}} params
    * @param {AbortSignal} [parentSignal] 父 Agent 被取消时连带取消子代理
    */
-  async spawn(params = {}, parentSignal) {
+  async spawn(params = {}, parentSignal, turn) {
     const task = String(params.task || '').trim();
     if (!task) return { ok: false, error: '子代理需要一个明确的任务描述' };
     if (this.runningCount() >= this.maxConcurrent) {
@@ -158,6 +160,10 @@ class SubAgentManager extends EventEmitter {
       steps: [],
       progress: '',
       agent: null,
+      // 轮次信息来自父 Agent 当前这条用户消息；没有就留空，
+      // 界面会退化为按日期分组（兼容旧会话和测试里的直接调用）。
+      turnId: String(turn?.id || ''),
+      turnLabel: String(turn?.label || ''),
     };
     this.entries.push(entry);
     this.emit('spawn', this.summary(entry));

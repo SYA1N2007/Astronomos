@@ -261,6 +261,41 @@ function makeManager(overrides = {}) {
     assert.match(r.error, /任务描述/);
   });
 
+  await t('spawn 记录用户轮次信息，summary 带出 turnId / turnLabel', async () => {
+    const { manager } = makeManager();
+    const turn = { id: 't123-1', label: '审查最近的改动', startedAt: 123 };
+    await manager.spawn({ task: '看 git 提交' }, undefined, turn);
+    const listed = manager.list()[0];
+    assert.strictEqual(listed.turnId, 't123-1');
+    assert.strictEqual(listed.turnLabel, '审查最近的改动');
+    await manager.closeAll();
+  });
+
+  await t('不同轮次的 spawn 保留各自批次，不互相覆盖', async () => {
+    const { manager } = makeManager();
+    await manager.spawn({ task: 'a' }, undefined, { id: 't1', label: '任务一' });
+    await manager.spawn({ task: 'b' }, undefined, { id: 't2', label: '任务二' });
+    await manager.spawn({ task: 'c' }, undefined, { id: 't1', label: '任务一' });
+    const byTurn = new Map();
+    for (const e of manager.list()) {
+      if (!byTurn.has(e.turnId)) byTurn.set(e.turnId, []);
+      byTurn.get(e.turnId).push(e.id);
+    }
+    assert.deepStrictEqual([...byTurn.keys()], ['t1', 't2']);
+    assert.deepStrictEqual(byTurn.get('t1'), ['s1', 's3']);
+    assert.deepStrictEqual(byTurn.get('t2'), ['s2']);
+    await manager.closeAll();
+  });
+
+  await t('没传轮次时不编造批次，保持空字符串', async () => {
+    const { manager } = makeManager();
+    await manager.spawn({ task: '旧调用' });
+    const listed = manager.list()[0];
+    assert.strictEqual(listed.turnId, '');
+    assert.strictEqual(listed.turnLabel, '');
+    await manager.closeAll();
+  });
+
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();

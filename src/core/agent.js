@@ -854,6 +854,15 @@ class Agent extends EventEmitter {
     this.busy = true;
     this.abortCtrl = new AbortController();
 
+    // 轮次标识：同一条用户消息里 spawn 的子代理属于同一批，界面据此分组。
+    // 时间+自增序号保证唯一，label 是给用户看的摘要（去掉附件正文）。
+    this._turnSeq = (this._turnSeq || 0) + 1;
+    this._turn = {
+      id: `t${Date.now()}-${this._turnSeq}`,
+      label: String(userInput || '').replace(/\s+/g, ' ').trim().slice(0, 40) || '新任务',
+      startedAt: Date.now(),
+    };
+
     // 附件拼进 user 消息本体，这样历史里也带着，后续轮次模型仍能看到
     const composed = composeUserContent(userInput, opts.attachments);
 
@@ -965,7 +974,7 @@ class Agent extends EventEmitter {
             const toolResult = await this.tools.execute(
               call.name,
               call.arguments,
-              { signal },
+              { signal, turn: this._turn },
             );
             const duration = Date.now() - started;
 

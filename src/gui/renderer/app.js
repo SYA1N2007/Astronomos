@@ -73,6 +73,71 @@ function updateSubagentBadge() {
   $('subagent-btn').classList.toggle('has-items', list.length > 0);
 }
 
+/** 一条子代理卡片 */
+function subCard(e) {
+  const last = e.steps?.[e.steps.length - 1];
+  const detail = e.progress || (last ? `${last.name}${last.text ? ' · ' + last.text : ''}` : '');
+  const ms = (e.endedAt || Date.now()) - e.startedAt;
+  const elapsed = ms < 60000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60000)}m`;
+  return `<div class="sub-card status-${esc(e.status)}" data-id="${esc(e.id)}">
+    <div class="sub-head">
+      <span class="sub-id">${esc(e.id)}</span>
+      <b>${esc(e.label)}</b>
+      <span class="sub-status">${esc(SUB_STATUS[e.status] || e.status)}</span>
+    </div>
+    <p class="sub-task">${esc(e.task)}</p>
+    ${detail ? `<div class="sub-progress">${esc(detail)}</div>` : ''}
+    <div class="sub-foot">
+      <span>${esc(elapsed)} · ${e.stepCount ?? (e.steps || []).length} 个工具步骤</span>
+      ${e.status === 'running' ? '<button class="sub-abort" type="button">取消</button>' : ''}
+    </div>
+    ${e.error ? `<div class="sub-error">${esc(e.error)}</div>` : ''}
+    ${e.result ? `<details class="sub-result"><summary>查看结果</summary><pre>${esc(e.result)}</pre></details>` : ''}
+  </div>`;
+}
+
+/** 按用户轮次把子代理分组。没有 turnId 的老记录退化为按日期分组。 */
+function groupSubagents(list) {
+  const groups = new Map();
+  for (const e of list) {
+    const d = new Date(e.startedAt || Date.now());
+    const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const key = e.turnId ? `turn:${e.turnId}` : `day:${day}`;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        key,
+        label: e.turnLabel || day,
+        day,
+        time: e.startedAt || Date.now(),
+        items: [],
+      });
+    }
+    const g = groups.get(key);
+    g.items.push(e);
+    // 组的排序时间取组内最新一条，这样最近活动的批次排最前
+    if ((e.startedAt || 0) > g.time) g.time = e.startedAt;
+  }
+  return [...groups.values()].sort((a, b) => b.time - a.time);
+}
+
+/** 组头：用户这条消息说了什么 + 时间 + 该批完成情况 */
+function subGroupHead(g) {
+  const done = g.items.filter((e) => e.status === 'done').length;
+  const running = g.items.filter((e) => e.status === 'running').length;
+  const failed = g.items.filter((e) => e.status === 'error' || e.status === 'aborted').length;
+  const bits = [];
+  if (running) bits.push(`${running} 运行中`);
+  if (done) bits.push(`${done} 完成`);
+  if (failed) bits.push(`${failed} 失败`);
+  if (!bits.length) bits.push(`${g.items.length} 个`);
+  const d = new Date(g.time);
+  const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return `<div class="sub-group-head">
+    <b title="${esc(g.label)}">${esc(g.label)}</b>
+    <span class="sub-group-meta">${esc(g.day)} ${esc(time)} · ${esc(bits.join(' / '))}</span>
+  </div>`;
+}
+
 function renderSubagentPanel() {
   const box = $('subagent-list');
   if (!box) return;
@@ -88,27 +153,12 @@ function renderSubagentPanel() {
     return;
   }
 
-  box.innerHTML = [...list].reverse().map((e) => {
-    const last = e.steps?.[e.steps.length - 1];
-    const detail = e.progress || (last ? `${last.name}${last.text ? ' · ' + last.text : ''}` : '');
-    const ms = (e.endedAt || Date.now()) - e.startedAt;
-    const elapsed = ms < 60000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60000)}m`;
-    return `<div class="sub-card status-${esc(e.status)}" data-id="${esc(e.id)}">
-      <div class="sub-head">
-        <span class="sub-id">${esc(e.id)}</span>
-        <b>${esc(e.label)}</b>
-        <span class="sub-status">${esc(SUB_STATUS[e.status] || e.status)}</span>
-      </div>
-      <p class="sub-task">${esc(e.task)}</p>
-      ${detail ? `<div class="sub-progress">${esc(detail)}</div>` : ''}
-      <div class="sub-foot">
-        <span>${esc(elapsed)} · ${e.stepCount ?? (e.steps || []).length} 个工具步骤</span>
-        ${e.status === 'running' ? '<button class="sub-abort" type="button">取消</button>' : ''}
-      </div>
-      ${e.error ? `<div class="sub-error">${esc(e.error)}</div>` : ''}
-      ${e.result ? `<details class="sub-result"><summary>查看结果</summary><pre>${esc(e.result)}</pre></details>` : ''}
-    </div>`;
-  }).join('');
+  box.innerHTML = groupSubagents(list).map((g) => `<section class="sub-group">
+    ${subGroupHead(g)}
+    <div class="sub-group-body">${[...g.items]
+      .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
+      .map(subCard).join('')}</div>
+  </section>`).join('');
 
   box.querySelectorAll('.sub-abort').forEach((btn) => {
     btn.addEventListener('click', async () => {

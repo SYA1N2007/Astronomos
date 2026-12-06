@@ -76,6 +76,8 @@ Up to four sub-agents run concurrently per session; older completed ones are ret
 
 Click **子代理** in the top bar to open the panel. It lists the tasks, live status, tool steps, elapsed time and final result for the **current conversation only** — switching sessions switches the panel. Each sidebar session also carries a sub-agent count.
 
+Sub-agents are grouped by the user message that spawned them, so several rounds of work in one conversation stay distinguishable. Each group header shows that message (truncated), the time, and a done/running/failed tally. Older records without turn information fall back to date-based grouping.
+
 A child does not see the parent conversation, so give it a self-contained task:
 
 ```
