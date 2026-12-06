@@ -45,6 +45,13 @@ class FakeAgent extends EventEmitter {
   async closeMCP() { this.closed = true; }
 }
 
+class FakeAgentWithReason extends EventEmitter {
+  constructor(reason) { super(); this.reason = reason; }
+  async run() { return { text: '', reason: this.reason }; }
+  abort() {}
+  async closeMCP() {}
+}
+
 function makeManager(overrides = {}) {
   const created = [];
   const manager = new SubAgentManager({
@@ -157,7 +164,55 @@ function makeManager(overrides = {}) {
     manager.abortAll();
     const r = await p;
     assert.strictEqual(created[0].aborted, true);
-    assert.strictEqual(r.status, 'done', 'fake 不处理 abort，状态由它自己决定');
+    assert.strictEqual(r.status, 'aborted', '取消必须记为 aborted，不能报 done');
+    assert.strictEqual(r.ok, false);
+  });
+
+  await t('run 返回 error / max_iterations 时不再误报 done', async () => {
+    for (const [reason, want] of [['error', 'error'], ['max_iterations', 'error'], ['aborted', 'aborted']]) {
+      const { manager } = makeManager();
+      manager.factory = async () => new FakeAgentWithReason(reason);
+      const r = await manager.spawn({ task: 'x' });
+      assert.strictEqual(r.status, want, `reason=${reason} 应为 ${want}，实际 ${r.status}`);
+      assert.strictEqual(r.ok, false);
+      await manager.closeAll();
+    }
+  });
+
+  await t('淘汰旧记录时发出 removed 事件', async () => {
+    const { manager } = makeManager({ maxTotal: 2, maxConcurrent: 4 });
+    const removed = [];
+    manager.on('removed', (p) => removed.push(p.id));
+    await manager.spawn({ task: 'a' });
+    await manager.spawn({ task: 'b' });
+    await manager.spawn({ task: 'c' });
+    assert.deepStrictEqual(removed, ['s1'], '应通知界面删掉 s1 这张卡片');
+  });
+
+  await t('factory 还没返回就被取消，返回后立刻 abort', async () => {
+    const { manager } = makeManager();
+    let built = null;
+    manager.factory = async () => {
+      await new Promise((r) => setTimeout(r, 30));
+      built = new FakeAgent({ hang: true });
+      return built;
+    };
+    const p = manager.spawn({ task: '慢启动' });
+    manager.abortAll();
+    await p;
+    assert.ok(built, 'factory 应已返回');
+    assert.strictEqual(built.aborted, true, 'factory 返回后必须补上 abort');
+  });
+
+  await t('高频增量被合并，不会每条都发事件', async () => {
+    const { manager } = makeManager();
+    let updates = 0;
+    manager.on('update', () => updates++);
+    const e = { id: 'x', steps: [], status: 'running' };
+    for (let i = 0; i < 100; i++) manager._emitUpdate(e);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.strictEqual(updates, 1, `100 条增量应合并成 1 条，实际 ${updates}`);
+    await manager.closeAll();
   });
 
   await t('closeAll 关闭每个子代理的 MCP 连接', async () => {

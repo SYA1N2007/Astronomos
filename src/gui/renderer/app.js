@@ -102,7 +102,7 @@ function renderSubagentPanel() {
       <p class="sub-task">${esc(e.task)}</p>
       ${detail ? `<div class="sub-progress">${esc(detail)}</div>` : ''}
       <div class="sub-foot">
-        <span>${esc(elapsed)} · ${(e.steps || []).length} 个工具步骤</span>
+        <span>${esc(elapsed)} · ${e.stepCount ?? (e.steps || []).length} 个工具步骤</span>
         ${e.status === 'running' ? '<button class="sub-abort" type="button">取消</button>' : ''}
       </div>
       ${e.error ? `<div class="sub-error">${esc(e.error)}</div>` : ''}
@@ -124,6 +124,17 @@ function upsertSubagent(sessionId, summary) {
   const i = list.findIndex((x) => x.id === summary.id);
   if (i >= 0) list[i] = { ...list[i], ...summary };
   else list.push(summary);
+  const s = sessions.find((x) => x.id === sessionId);
+  if (s) s.subagents = [...list];
+  renderSessions();
+  if (sessionId === activeId) renderSubagentPanel();
+}
+
+function removeSubagent(sessionId, id) {
+  const list = subagentsOf(sessionId);
+  const i = list.findIndex((x) => x.id === id);
+  if (i < 0) return;
+  list.splice(i, 1);
   const s = sessions.find((x) => x.id === sessionId);
   if (s) s.subagents = [...list];
   renderSessions();
@@ -372,6 +383,7 @@ function renderSessions() {
       const r = await astro.sessionClose(id);
       if (!r.ok) return UI.toast(r.error, 'err');
       buffers.delete(id);
+      subagents.delete(id);   // 会话关掉后别把它的子代理记录留在内存里
       sessions = r.list;
       if (!sessions.some((s) => s.id === activeId)) activeId = sessions[0].id;
       await loadSession();
@@ -525,6 +537,9 @@ astro.onEvent(({ type, sessionId, payload }) => {
     case 'subagent:done':
       // sessionId 是父会话，子代理永远挂在发起它的对话下面
       upsertSubagent(sid, payload);
+      break;
+    case 'subagent:removed':
+      removeSubagent(sid, payload.id);
       break;
     case 'assistant:start':
       pushItem(sid, { kind: 'assistant', text: '' });

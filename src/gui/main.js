@@ -218,7 +218,7 @@ function makeSubAgent(parentId, childId, task) {
 
 /** 子代理事件转发给渲染进程；sessionId 始终是父会话，面板按会话隔离 */
 function bindSubagents(sessionId, manager) {
-  for (const type of ['spawn', 'update', 'done']) {
+  for (const type of ['spawn', 'update', 'done', 'removed']) {
     manager.on(type, (p) => emit(`subagent:${type}`, sessionId, p || {}));
   }
 }

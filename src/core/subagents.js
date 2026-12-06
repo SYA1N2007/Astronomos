@@ -27,6 +27,25 @@ class SubAgentManager extends EventEmitter {
     this.maxTotal = maxTotal;
     this.seq = 0;
     this.entries = [];
+    // 流式增量每秒可能几十条，面板不需要这么密。按 id 合并后 80ms  flush 一次，
+    // 每个子代理都能保住自己的最新状态，不会互相覆盖。
+    this._pending = new Map();
+    this._updateTimer = null;
+    this._lastUpdateAt = 0;
+  }
+
+  /** 合并高频事件，避免把整条 IPC 通道和侧栏 DOM 刷爆 */
+  _emitUpdate(entry) {
+    this._pending.set(entry.id, entry);
+    if (this._updateTimer) return;
+    const wait = Math.max(0, 80 - (Date.now() - this._lastUpdateAt));
+    this._updateTimer = setTimeout(() => {
+      this._updateTimer = null;
+      this._lastUpdateAt = Date.now();
+      const pending = [...this._pending.values()];
+      this._pending.clear();
+      for (const e of pending) this.emit('update', this.summary(e));
+    }, wait);
   }
 
   /** 只给展示层看的摘要，不暴露 Agent 实例 */
@@ -41,6 +60,7 @@ class SubAgentManager extends EventEmitter {
       result: e.result || '',
       error: e.error || '',
       steps: e.steps.slice(-12),
+      stepCount: e.steps.length,
       progress: e.progress || '',
     };
   }
@@ -65,13 +85,13 @@ class SubAgentManager extends EventEmitter {
   _pushStep(e, step) {
     e.steps.push(step);
     if (e.steps.length > 40) e.steps.splice(0, e.steps.length - 40);
-    this.emit('update', this.summary(e));
+    this._emitUpdate(e);
   }
 
   _bind(entry, agent) {
     agent.on('thinking', (p) => {
       entry.progress = String(p?.text || '').slice(0, 160);
-      this.emit('update', this.summary(entry));
+      this._emitUpdate(entry);
     });
     agent.on('tool:start', (p) => {
       this._pushStep(entry, {
@@ -86,12 +106,12 @@ class SubAgentManager extends EventEmitter {
       if (step) {
         step.status = p?.ok === false ? 'error' : 'ok';
         step.duration = p?.duration ?? 0;
-        this.emit('update', this.summary(entry));
+        this._emitUpdate(entry);
       }
     });
     agent.on('assistant:delta', (p) => {
       entry.progress = String(p?.text || '').slice(0, 160);
-      this.emit('update', this.summary(entry));
+      this._emitUpdate(entry);
     });
     agent.on('error', (p) => {
       entry.error = String(p?.message || '未知错误');
@@ -117,8 +137,11 @@ class SubAgentManager extends EventEmitter {
     // 总数满了就淘汰最早已完成的一条，而不是永久拒绝新任务
     if (this.entries.length >= this.maxTotal) {
       const idx = this.entries.findIndex((e) => e.status !== 'running');
-      if (idx >= 0) this.entries.splice(idx, 1);
-      else return { ok: false, error: `子代理已达上限（${this.maxTotal}）` };
+      if (idx >= 0) {
+        const [removed] = this.entries.splice(idx, 1);
+        // 不通知的话界面上会永远留着这条已经被淘汰的卡片
+        this.emit('removed', { id: removed.id });
+      } else return { ok: false, error: `子代理已达上限（${this.maxTotal}）` };
     }
 
     const id = `s${++this.seq}`;
@@ -139,7 +162,10 @@ class SubAgentManager extends EventEmitter {
     this.entries.push(entry);
     this.emit('spawn', this.summary(entry));
 
-    const onParentAbort = () => entry.agent?.abort();
+    const onParentAbort = () => {
+      entry.abortRequested = true;
+      entry.agent?.abort();
+    };
     if (parentSignal) {
       if (parentSignal.aborted) onParentAbort();
       else parentSignal.addEventListener('abort', onParentAbort, { once: true });
@@ -149,18 +175,35 @@ class SubAgentManager extends EventEmitter {
       // factory 由 main.js 注入，负责按父会话的配置造一个子 Agent
       const agent = await this.factory({ sessionId: `${this.sessionId}:sub-${id}`, id, task });
       entry.agent = agent;
-      if (parentSignal?.aborted) agent.abort();
+      // factory 还没返回时就收到取消请求的情况
+      if (parentSignal?.aborted || entry.abortRequested) agent.abort();
       this._bind(entry, agent);
 
       const result = await agent.run(task);
       entry.result = String(result?.text || '').trim();
-      entry.status = 'done';
+      // run() 正常 return 不等于成功：取消和跑到迭代上限也是正常返回的。
+      // 早期版本一律记成 done，父 Agent 会拿到空结果还以为子任务成功了。
+      const reason = result?.reason || 'completed';
+      if (reason === 'aborted' || entry.abortRequested) {
+        entry.status = 'aborted';
+      } else if (reason === 'error') {
+        entry.status = 'error';
+        if (!entry.error) entry.error = '子代理执行出错';
+      } else if (reason === 'max_iterations') {
+        entry.status = 'error';
+        if (!entry.error) entry.error = '达到最大迭代次数，任务可能未完成';
+      } else {
+        entry.status = 'done';
+      }
     } catch (err) {
       entry.error = String(err?.message || err);
       entry.status = entry.error === 'aborted' ? 'aborted' : 'error';
     } finally {
       entry.endedAt = Date.now();
       parentSignal?.removeEventListener?.('abort', onParentAbort);
+      // 这条的最终状态由 done 事件带出去；只把它从待发队列里摘掉。
+      // 别清空整个队列——并发的其他子代理还有自己的增量在里面。
+      this._pending.delete(entry.id);
       this.emit('done', this.summary(entry));
     }
 
@@ -177,12 +220,20 @@ class SubAgentManager extends EventEmitter {
 
   abortAll() {
     for (const e of this.entries) {
-      if (e.status === 'running') e.agent?.abort();
+      if (e.status !== 'running') continue;
+      // factory 可能还没返回，此时 e.agent 为空；留个标记让它返回后立刻 abort
+      e.abortRequested = true;
+      e.agent?.abort();
     }
   }
 
   async closeAll() {
     this.abortAll();
+    if (this._updateTimer) {
+      clearTimeout(this._updateTimer);
+      this._updateTimer = null;
+    }
+    this._pending.clear();
     for (const e of this.entries) {
       try { await e.agent?.closeMCP?.(); } catch { /* ignore */ }
       e.agent = null;
