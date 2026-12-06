@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('astro', {
   sessionRename: (id, title) => ipcRenderer.invoke('session:rename', { id, title }),
   send: (id, text) => ipcRenderer.invoke('message:send', { id, text }),
   abort: (id) => ipcRenderer.invoke('message:abort', id),
+  subagentList: (id) => ipcRenderer.invoke('subagent:list', id),
+  subagentAbort: (id, subId) => ipcRenderer.invoke('subagent:abort', { id, subId }),
   modelInfo: (id) => ipcRenderer.invoke('model:info', id),
   modelList: (id) => ipcRenderer.invoke('model:models', id),
   modelSet: (id, model) => ipcRenderer.invoke('model:set', { id, model }),

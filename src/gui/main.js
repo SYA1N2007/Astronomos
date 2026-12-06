@@ -10,6 +10,7 @@ const path = require('path');
 const { app, BrowserWindow, ipcMain, shell, dialog, nativeTheme, Menu, screen, nativeImage } = require('electron');
 
 const { Agent } = require('../core/agent');
+const { SubAgentManager } = require('../core/subagents');
 const { ProviderStore } = require('../providers/store');
 const { CATALOG } = require('../providers/catalog');
 const { GuiSessionStore } = require('./session-store');
@@ -163,6 +164,65 @@ function bind(sessionId, agent) {
   });
 }
 
+/**
+ * 给某个会话造一个子 Agent。子代理不递归：新 Agent 上没有注册 spawn_agent。
+ * 它继承父会话的工作区、权限、shell、provider 和 model，
+ * 但有自己的 history / memoryDir / 快照 sessionId，所以撤销不会串到父会话。
+ */
+function makeSubAgent(parentId, childId, task) {
+  const parent = sessions.get(parentId)?.agent;
+  const memDir = path.join(userData(), 'data', 'subagents', `${parentId}-${childId}`);
+  fs.mkdirSync(memDir, { recursive: true });
+
+  const agent = new Agent({
+    providers: store,
+    config: {
+      memoryDir: memDir,
+      workspaceRoot: process.cwd(),
+      enableNativeTools: true,
+      maxContextTokens: 16000,
+      sessionId: `${parentId}:sub-${childId}`,
+    },
+  });
+
+  if (parent) {
+    agent.setPermissionMode(parent.getPermissionMode());
+    agent.setShellMode(parent.getShellMode());
+    const info = parent.getModelInfo();
+    try { agent.useProvider(info.providerId); agent.useModel(info.model); } catch { /* 用默认模型 */ }
+  }
+
+  // 写入审批沿用父会话的设置，弹窗也挂在父会话上（子代理没有自己的窗口）
+  agent.setWriteGuard(async (req) => {
+    if (appSettings.autoApprove) return true;
+    if (!win || win.isDestroyed()) return true;
+    const id = ++approvalSeq;
+    return await new Promise((resolve) => {
+      pendingApprovals.set(id, resolve);
+      emit('approval:request', parentId, {
+        id,
+        title: `子代理 ${childId} · ${String(task).replace(/\s+/g, ' ').slice(0, 20)}`,
+        tool: req.tool,
+        path: req.path,
+        diff: req.diff,
+        conflict: req.conflict,
+      });
+      setTimeout(() => {
+        if (pendingApprovals.delete(id)) resolve(false);
+      }, 5 * 60 * 1000);
+    });
+  });
+
+  return agent;
+}
+
+/** 子代理事件转发给渲染进程；sessionId 始终是父会话，面板按会话隔离 */
+function bindSubagents(sessionId, manager) {
+  for (const type of ['spawn', 'update', 'done']) {
+    manager.on(type, (p) => emit(`subagent:${type}`, sessionId, p || {}));
+  }
+}
+
 /** 用一条元数据启动会话，并从它的 memoryDir 恢复历史 */
 function bootSession(entry) {
   const agent = new Agent({
@@ -197,9 +257,23 @@ function bootSession(entry) {
   });
 
   const restored = agent.restoreSession();
+
+  // 一个会话一个子代理管理器。工具闭包捕获这个 manager，
+  // 所以父 Agent 调用 spawn_agent 时落进的就是本会话的池子。
+  const manager = new SubAgentManager({
+    sessionId: entry.id,
+    factory: ({ id, task }) => makeSubAgent(entry.id, id, task),
+    maxConcurrent: 4,
+    maxTotal: 24,
+  });
+  agent.tools.registerTool('spawn_agent', (params, ctx) =>
+    manager.spawn(params, ctx?.signal));
+  bindSubagents(entry.id, manager);
+
   sessions.set(entry.id, {
     id: entry.id,
     agent,
+    manager,
     title: entry.title,
     busy: false,
     restored: restored.restored,
@@ -229,6 +303,7 @@ function sessionList() {
     model: s.agent.getModelInfo(),
     permission: s.agent.getPermissionMode(),
     shell: !!s.agent.getShellMode(),
+    subagents: s.manager.list(),
   }));
 }
 
@@ -252,6 +327,8 @@ function registerIpc() {
     if (!rec) return { ok: false, error: '会话不存在' };
     if (sessions.size <= 1) return { ok: false, error: '至少保留一个会话' };
     if (rec.busy) rec.agent.abort();
+    rec.manager?.abortAll();
+    rec.manager?.closeAll().catch(() => {});
     rec.agent.closeMCP?.().catch(() => {});
     sessions.delete(id);
     sessionStore.remove(id);
@@ -290,6 +367,15 @@ function registerIpc() {
   ipcMain.handle('message:abort', (_e, id) => {
     const rec = sessions.get(id);
     if (rec?.busy) rec.agent.abort();
+    rec?.manager?.abortAll();
+    return { ok: true };
+  });
+
+  ipcMain.handle('subagent:list', (_e, id) => sessions.get(id)?.manager?.list() || []);
+  ipcMain.handle('subagent:abort', (_e, { id, subId }) => {
+    const entry = sessions.get(id)?.manager?.get(subId);
+    if (!entry) return { ok: false, error: '子代理不存在' };
+    entry.agent?.abort();
     return { ok: true };
   });
 
@@ -484,7 +570,10 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
-  for (const s of sessions.values()) s.agent.closeMCP?.().catch(() => {});
+  for (const s of sessions.values()) {
+    s.agent.closeMCP?.().catch(() => {});
+    s.manager?.closeAll().catch(() => {});
+  }
   // 会话都归还引用后池子应该已经空了，这里再兜一次底，别留下孤儿进程
   require('../plugins/mcp-pool').closeAll().catch(() => {});
   if (process.platform !== 'darwin') app.quit();

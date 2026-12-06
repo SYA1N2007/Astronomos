@@ -1,6 +1,6 @@
 {
   "name": "personal-agent",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "description": "Open-source autonomous AI agent — CLI and desktop GUI",
   "main": "src/gui/main.js",
   "bin": {
@@ -30,7 +30,8 @@
     "test:security": "node test-security.js",
     "test:e2e": "node test-e2e.js",
     "test:native": "node test-native-e2e.js",
-    "test:v134": "node test-v134.js"
+    "test:v134": "node test-v134.js",
+    "test:v135": "node test-v135.js"
   },
   "license": "MIT",
   "devDependencies": {

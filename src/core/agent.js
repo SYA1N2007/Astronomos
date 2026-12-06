@@ -1022,6 +1022,7 @@ class Agent extends EventEmitter {
         this.memory.saveConversation(this.history);
       } catch { /* ignore */ }
       this.emit('done', { reason, text: finalText });
+      return { text: finalText, reason };
     }
   }
 

@@ -45,10 +45,97 @@ let searchTerm = '';
 // item: { kind:'user'|'assistant'|'info'|'error'|'group', text, count, steps:[{text,status}] }
 const buffers = new Map();
 
+// 子代理按会话隔离：切会话时面板只从这张表里取当前会话的条目
+const subagents = new Map();
+
 function buf(id = activeId) {
   if (!buffers.has(id)) buffers.set(id, []);
   return buffers.get(id);
 }
+
+// ---------------------------------------------------------------- 子代理面板
+
+function subagentsOf(id = activeId) {
+  if (!subagents.has(id)) subagents.set(id, []);
+  return subagents.get(id);
+}
+
+const SUB_STATUS = {
+  running: '运行中', done: '完成', error: '失败', aborted: '已取消',
+};
+
+function updateSubagentBadge() {
+  const list = subagentsOf(activeId);
+  const badge = $('subagent-count');
+  if (!badge) return;
+  badge.textContent = String(list.length);
+  badge.classList.toggle('busy', list.some((x) => x.status === 'running'));
+  $('subagent-btn').classList.toggle('has-items', list.length > 0);
+}
+
+function renderSubagentPanel() {
+  const box = $('subagent-list');
+  if (!box) return;
+  const list = subagentsOf(activeId);
+  const session = sessions.find((s) => s.id === activeId);
+  $('subagent-scope').textContent = `${session?.title || '当前会话'} · ${list.length} 个`;
+
+  if (!list.length) {
+    box.innerHTML = `<div class="drawer-empty">
+      这个会话还没有子代理。<br>让主 Agent 用 <code>spawn_agent</code> 分派独立任务即可。
+    </div>`;
+    updateSubagentBadge();
+    return;
+  }
+
+  box.innerHTML = [...list].reverse().map((e) => {
+    const last = e.steps?.[e.steps.length - 1];
+    const detail = e.progress || (last ? `${last.name}${last.text ? ' · ' + last.text : ''}` : '');
+    const ms = (e.endedAt || Date.now()) - e.startedAt;
+    const elapsed = ms < 60000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60000)}m`;
+    return `<div class="sub-card status-${esc(e.status)}" data-id="${esc(e.id)}">
+      <div class="sub-head">
+        <span class="sub-id">${esc(e.id)}</span>
+        <b>${esc(e.label)}</b>
+        <span class="sub-status">${esc(SUB_STATUS[e.status] || e.status)}</span>
+      </div>
+      <p class="sub-task">${esc(e.task)}</p>
+      ${detail ? `<div class="sub-progress">${esc(detail)}</div>` : ''}
+      <div class="sub-foot">
+        <span>${esc(elapsed)} · ${(e.steps || []).length} 个工具步骤</span>
+        ${e.status === 'running' ? '<button class="sub-abort" type="button">取消</button>' : ''}
+      </div>
+      ${e.error ? `<div class="sub-error">${esc(e.error)}</div>` : ''}
+      ${e.result ? `<details class="sub-result"><summary>查看结果</summary><pre>${esc(e.result)}</pre></details>` : ''}
+    </div>`;
+  }).join('');
+
+  box.querySelectorAll('.sub-abort').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.closest('.sub-card')?.dataset.id;
+      if (id) await astro.subagentAbort(activeId, id);
+    });
+  });
+  updateSubagentBadge();
+}
+
+function upsertSubagent(sessionId, summary) {
+  const list = subagentsOf(sessionId);
+  const i = list.findIndex((x) => x.id === summary.id);
+  if (i >= 0) list[i] = { ...list[i], ...summary };
+  else list.push(summary);
+  const s = sessions.find((x) => x.id === sessionId);
+  if (s) s.subagents = [...list];
+  renderSessions();
+  if (sessionId === activeId) renderSubagentPanel();
+}
+
+$('subagent-btn').addEventListener('click', () => {
+  const d = $('subagent-drawer');
+  d.hidden = !d.hidden;
+  if (!d.hidden) renderSubagentPanel();
+});
+$('subagent-close').addEventListener('click', () => { $('subagent-drawer').hidden = true; });
 
 // ---------------------------------------------------------------- 滚动
 
@@ -268,7 +355,7 @@ function renderSessions() {
   box.innerHTML = list.map((s) => `
     <div class="session-item ${s.id === activeId ? 'active' : ''}" data-id="${s.id}">
       ${s.busy ? '<span class="busy-dot"></span>' : '<span class="dot-slot"></span>'}
-      <span class="title">${esc(s.title)}${s.messages ? `<span class="msg-count">${s.messages}</span>` : ''}</span>
+      <span class="title">${esc(s.title)}${s.messages ? `<span class="msg-count">${s.messages}</span>` : ''}${(s.subagents || []).length ? `<span class="sub-badge">${s.subagents.length}</span>` : ''}</span>
       <button class="close" data-close="${s.id}" title="关闭会话" aria-label="关闭会话 ${esc(s.title)}">${ICON.close}</button>
     </div>`).join('');
 
@@ -362,6 +449,9 @@ async function loadSession() {
   }
   rebuild({ toBottom: true });
   updateTopbar();
+  // 子代理按会话取：切到哪个会话就只看哪个会话的子任务
+  subagents.set(activeId, (await astro.subagentList(activeId)) || []);
+  renderSubagentPanel();
   await refreshModel();
 }
 
@@ -430,6 +520,12 @@ astro.onEvent(({ type, sessionId, payload }) => {
   }
 
   switch (type) {
+    case 'subagent:spawn':
+    case 'subagent:update':
+    case 'subagent:done':
+      // sessionId 是父会话，子代理永远挂在发起它的对话下面
+      upsertSubagent(sid, payload);
+      break;
     case 'assistant:start':
       pushItem(sid, { kind: 'assistant', text: '' });
       break;

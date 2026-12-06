@@ -1,0 +1,188 @@
+'use strict';
+
+/**
+ * v1.5.0 测试：子代理管理器。
+ *
+ * 重点验证「按会话隔离」和限额——这两处一旦写错，
+ * 要么子代理跑到别的会话面板里，要么父会话被无限 spawn 拖死。
+ */
+
+const path = require('path');
+const assert = require('assert');
+const { EventEmitter } = require('events');
+
+const { SubAgentManager } = require(path.join(__dirname, 'src', 'core', 'subagents.js'));
+const { TOOL_SCHEMAS } = require(path.join(__dirname, 'src', 'tools', 'schemas.js'));
+
+let pass = 0, fail = 0;
+async function t(name, fn) {
+  try {
+    await fn();
+    pass++;
+    console.log(`  ✓ ${name}`);
+  } catch (err) {
+    fail++;
+    console.log(`  ✗ ${name}\n      ${err.message}`);
+  }
+}
+
+class FakeAgent extends EventEmitter {
+  constructor(opts) { super(); this.opts = opts; this.aborted = false; this.closed = false; }
+  async run(task) {
+    if (this.opts.hang) {
+      await new Promise((r) => setTimeout(r, 500));
+      return { text: '', reason: 'aborted' };
+    }
+    this.emit('thinking', { text: '正在分析' });
+    this.emit('tool:start', { name: 'read_file', args: { path: 'a.js' } });
+    await new Promise((r) => setTimeout(r, 8));
+    this.emit('tool:end', { name: 'read_file', ok: true, duration: 5 });
+    this.emit('assistant:delta', { text: '结论' });
+    this.emit('done', { reason: 'completed', text: '结论：' + task });
+    return { text: '结论：' + task, reason: 'completed' };
+  }
+  abort() { this.aborted = true; }
+  async closeMCP() { this.closed = true; }
+}
+
+function makeManager(overrides = {}) {
+  const created = [];
+  const manager = new SubAgentManager({
+    sessionId: 1,
+    factory: async (o) => {
+      const a = new FakeAgent(o);
+      created.push(a);
+      return a;
+    },
+    ...overrides,
+  });
+  return { manager, created };
+}
+
+(async () => {
+  await t('spawn 跑完返回子代理的最终文本', async () => {
+    const { manager } = makeManager();
+    const r = await manager.spawn({ task: '审查鉴权模块' });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.status, 'done');
+    assert.ok(r.result.includes('审查鉴权模块'), `实际结果：${r.result}`);
+    assert.ok(r.durationMs >= 0);
+  });
+
+  await t('spawn 事件按顺序发出 spawn → update → done', async () => {
+    const { manager } = makeManager();
+    const seen = [];
+    manager.on('spawn', (p) => seen.push(`spawn:${p.status}`));
+    manager.on('update', (p) => seen.push(`update:${p.status}`));
+    manager.on('done', (p) => seen.push(`done:${p.status}`));
+    await manager.spawn({ task: 'x' });
+    assert.strictEqual(seen[0], 'spawn:running');
+    assert.ok(seen.includes('update:running'));
+    assert.strictEqual(seen[seen.length - 1], 'done:done');
+  });
+
+  await t('工具步骤被记录并带上状态', async () => {
+    const { manager } = makeManager();
+    await manager.spawn({ task: 'x' });
+    const e = manager.get('s1');
+    const tool = e.steps.find((s) => s.kind === 'tool');
+    assert.ok(tool, '没有记录工具步骤');
+    assert.strictEqual(tool.status, 'ok');
+    assert.strictEqual(tool.duration, 5);
+  });
+
+  await t('并发上限：超出的 spawn 返回 retryable', async () => {
+    const { manager } = makeManager({ maxConcurrent: 1 });
+    const hangFactory = async (o) => {
+      const a = new FakeAgent({ ...o, hang: true });
+      return a;
+    };
+    manager.factory = hangFactory;
+    const p1 = manager.spawn({ task: '占用中' });
+    const r2 = await manager.spawn({ task: '第二个' });
+    assert.strictEqual(r2.ok, false);
+    assert.strictEqual(r2.retryable, true, '应该告诉调用方稍后重试');
+    manager.abortAll();
+    await p1;
+  });
+
+  await t('两个管理器的子代理互不串台', async () => {
+    const a = makeManager({ sessionId: 1 });
+    const b = makeManager({ sessionId: 2 });
+    await a.manager.spawn({ task: '会话一的任务' });
+    await b.manager.spawn({ task: '会话二的任务' });
+    assert.strictEqual(a.manager.list().length, 1);
+    assert.strictEqual(b.manager.list().length, 1);
+    assert.strictEqual(a.manager.get('s1').task, '会话一的任务');
+    assert.strictEqual(b.manager.get('s1').task, '会话二的任务');
+  });
+
+  await t('factory 收到带父会话 id 的独立 sessionId', async () => {
+    const seen = [];
+    const { manager } = makeManager({ sessionId: 42 });
+    manager.factory = async (o) => { seen.push(o); return new FakeAgent(o); };
+    await manager.spawn({ task: 'x' });
+    assert.strictEqual(seen[0].sessionId, '42:sub-s1');
+    assert.strictEqual(seen[0].id, 's1');
+  });
+
+  await t('总数满时淘汰最早的已完成项，而不是永久拒绝', async () => {
+    const { manager } = makeManager({ maxTotal: 2, maxConcurrent: 4 });
+    await manager.spawn({ task: '第一条' });
+    await manager.spawn({ task: '第二条' });
+    const r = await manager.spawn({ task: '第三条' });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(manager.list().length, 2);
+    assert.ok(!manager.list().some((x) => x.task === '第一条'), '最早的已完成项应被淘汰');
+  });
+
+  await t('factory 抛错时标记 error 而不是抛出到父 Agent', async () => {
+    const { manager } = makeManager();
+    manager.factory = async () => { throw new Error('起不来'); };
+    const r = await manager.spawn({ task: 'x' });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.status, 'error');
+    assert.match(r.error, /起不来/);
+  });
+
+  await t('abortAll 取消正在运行的子代理', async () => {
+    const { manager, created } = makeManager();
+    manager.factory = async (o) => {
+      const a = new FakeAgent({ ...o, hang: true });
+      created.push(a);
+      return a;
+    };
+    const p = manager.spawn({ task: '长任务' });
+    await new Promise((r) => setTimeout(r, 20));
+    manager.abortAll();
+    const r = await p;
+    assert.strictEqual(created[0].aborted, true);
+    assert.strictEqual(r.status, 'done', 'fake 不处理 abort，状态由它自己决定');
+  });
+
+  await t('closeAll 关闭每个子代理的 MCP 连接', async () => {
+    const { manager, created } = makeManager();
+    await manager.spawn({ task: 'a' });
+    await manager.spawn({ task: 'b' });
+    await manager.closeAll();
+    assert.ok(created.every((a) => a.closed));
+  });
+
+  await t('spawn_agent schema 存在且 task 必填', () => {
+    const s = TOOL_SCHEMAS.find((x) => x.function.name === 'spawn_agent');
+    assert.ok(s, '缺少 spawn_agent schema');
+    assert.deepStrictEqual(s.function.parameters.required, ['task']);
+    assert.strictEqual(s.function.parameters.additionalProperties, false);
+    assert.match(s.function.description, /child agent/i);
+  });
+
+  await t('空任务直接拒绝', async () => {
+    const { manager } = makeManager();
+    const r = await manager.spawn({ task: '   ' });
+    assert.strictEqual(r.ok, false);
+    assert.match(r.error, /任务描述/);
+  });
+
+  console.log(`\n${pass} passed, ${fail} failed`);
+  process.exit(fail ? 1 : 0);
+})();

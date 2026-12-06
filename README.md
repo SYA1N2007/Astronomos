@@ -68,7 +68,22 @@ npm run gui
 
 Shortcuts: `Ctrl+N` new session · `Ctrl+K` search sessions · `Ctrl+,` settings · `Esc` close dialogs
 
-The app icon is pickable under Settings → 通用: **星轨** (default, monochrome concentric arcs), 星光, 浑仪, 星盘, 轨道. Switching updates the window and taskbar icon immediately. The icon baked into the `.exe` and the installer is chosen at build time:
+### Sub-agents
+
+The main agent can delegate independent subtasks with the `spawn_agent` tool. It inherits the parent session's workspace, permission mode, shell mode, provider and model, but gets its own history, memory directory and snapshot scope — so its writes are undoable separately and it cannot spawn further agents.
+
+Up to four sub-agents run concurrently per session; older completed ones are retired after 24. A child is cancelled automatically when its parent session is aborted or closed.
+
+Click **子代理** in the top bar to open the panel. It lists the tasks, live status, tool steps, elapsed time and final result for the **current conversation only** — switching sessions switches the panel. Each sidebar session also carries a sub-agent count.
+
+A child does not see the parent conversation, so give it a self-contained task:
+
+```
+把 src/security 下的鉴权逻辑审一遍，列出可能的绕过点，
+每个都要有文件名和行号，不要改代码。
+```
+
+The app icon is pickable under Settings → 通用: **星轨** (default, three orbital ellipses with solid nodes), 星光, 浑仪, 星盘, 轨道. Switching updates the window and taskbar icon immediately. The icon baked into the `.exe` and the installer is chosen at build time:
 
 ```bash
 npm run build:icon -- --variant=armillary   # regenerate build/icon.ico

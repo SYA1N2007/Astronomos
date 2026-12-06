@@ -137,6 +137,28 @@ const TOOL_SCHEMAS = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'spawn_agent',
+      description: 'Delegate an independent, well-scoped subtask to a child agent and wait for its result. Use it when a task can be parallelized or when a separate context helps: e.g. audit one module while you work on another, research a library, or verify a change. The child inherits your workspace, permissions, provider and model; it cannot spawn further agents. Give it a self-contained task with concrete goals and expected output — it does not see your conversation. Returns {ok, id, status, result, durationMs}.',
+      parameters: {
+        type: 'object',
+        properties: {
+          task: {
+            type: 'string',
+            description: 'Full self-contained instructions for the child agent. Include what to inspect/change and what to report back.',
+          },
+          label: {
+            type: 'string',
+            description: 'Short label shown in the sub-agent panel, e.g. "审查鉴权模块". Defaults to a truncated task.',
+          },
+        },
+        required: ['task'],
+        additionalProperties: false,
+      },
+    },
+  },
 ];
 
 /** 文本协议模式下，把 schema 渲染成提示词里的人类可读描述 */

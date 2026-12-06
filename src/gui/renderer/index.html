@@ -43,6 +43,10 @@
       <header class="topbar">
         <div class="topbar-left"><span id="session-title">新会话</span><span id="status-dot" class="dot"></span></div>
         <div class="topbar-right">
+          <button id="subagent-btn" class="chip" title="查看本会话的子代理">
+            <svg class="ico ico-sm" viewBox="0 0 16 16" aria-hidden="true"><circle cx="4" cy="8" r="1.8"/><circle cx="12" cy="4" r="1.8"/><circle cx="12" cy="12" r="1.8"/><path d="M5.8 7.2l4.4-2.4M5.8 8.8l4.4 2.4"/></svg>
+            <span>子代理</span><span class="badge" id="subagent-count">0</span>
+          </button>
           <button id="perm-btn" class="chip" title="切换权限模式">
             <svg class="ico ico-sm" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.8 7V5.2a2.2 2.2 0 0 1 4.4 0V7"/></svg>
             <span id="perm-label">仅工作区</span>
@@ -53,6 +57,18 @@
           </button>
         </div>
       </header>
+
+      <!-- 子代理面板：只显示当前会话的子任务，切会话会跟着换 -->
+      <aside class="subagent-drawer" id="subagent-drawer" hidden>
+        <div class="drawer-head">
+          <div><b>子代理</b><span class="muted" id="subagent-scope">当前会话</span></div>
+          <button id="subagent-close" class="icon-btn" aria-label="关闭子代理面板">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+        </div>
+        <div class="drawer-body" id="subagent-list"></div>
+        <div class="drawer-foot">主 Agent 调用 <code>spawn_agent</code> 时，子任务会显示在这里。子代理不会继承对话上下文。</div>
+      </aside>
 
       <div class="messages" id="messages">
         <div class="empty-state">
