@@ -1012,9 +1012,11 @@ class Agent extends EventEmitter {
 
       // 任务没完成且这一轮一条回复都没产生时，丢掉刚 push 的 user 消息。
       // 否则历史里会留下"问了但没人答"的孤立消息，污染下一轮上下文。
+      // 只看最后一条而不是 history.length===1 —— 恢复过历史的会话里，
+      // 这个条件永远不成立，取消时会把孤立的用户消息留在磁盘上。
+      const last = this.history[this.history.length - 1];
       if (reason !== 'completed' && reason !== 'max_iterations'
-        && this.history.length === 1 && this.history[0].role === 'user'
-        && this.history[0].content === composed) {
+        && last?.role === 'user' && last.content === composed) {
         this.history.pop();
       }
 

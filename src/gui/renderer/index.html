@@ -199,7 +199,8 @@
             <div><b>写入前确认</b><p class="muted">改已有文件前先看 diff 再决定；关掉后仍然可以撤销</p></div>
             <label class="switch"><input type="checkbox" id="auto-approve" aria-label="写入前确认"><span></span></label>
           </div>
-          <div class="setting-row">
+          <!-- 还没实现的选项先藏起来，摆着能改却没效果比没有更糟 -->
+          <div class="setting-row" hidden>
             <div><b>繁忙时的发送行为</b><p class="muted">当前会话运行中是否允许继续排队</p></div>
             <select id="busy-behavior"><option>提示忙碌</option><option>排队发送</option></select>
           </div>

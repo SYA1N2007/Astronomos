@@ -153,6 +153,10 @@ class ToolRegistry {
     // 写盘前快照（撤销用）与可选的人工审批钩子
     this.snapshots = options.snapshots || null;
     this.guard = options.guard || null;
+    // 同一轮里的工具是 Promise.all 并行跑的。两个写工具瞄准同一个文件时，
+    // 如果各自读一遍 before 再写，后写的会覆盖前一个的改动。
+    // 按绝对路径串行化「读-改-写」，不同文件仍然并行。
+    this._writeChains = new Map();
     this._registerDefaults();
   }
 
@@ -206,18 +210,42 @@ class ToolRegistry {
     return TOOL_SCHEMAS.filter((s) => names.has(s.function.name));
   }
 
+  _toolError(err) {
+    const denied = err instanceof SecurityError;
+    return {
+      ok: false,
+      error: err.message,
+      ...(denied ? { denied: true } : {}),
+    };
+  }
+
   async execute(name, params, ctx = {}) {
     const fn = this.tools.get(name);
     if (!fn) return { ok: false, error: `Tool not found: ${name}` };
+    const p = params || {};
+
+    // 写工具按目标文件排队；路径无效时让工具自己报错，这里不拦
+    let key = null;
+    if (name === 'edit_file' || name === 'write_file') {
+      try { key = resolveSafePath(p.path || p.filePath, this.policy); } catch { key = null; }
+    }
+    if (!key) {
+      try { return await fn(p, ctx); } catch (err) { return this._toolError(err); }
+    }
+
+    const prev = this._writeChains.get(key) || Promise.resolve();
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const chain = prev.then(() => gate);
+    this._writeChains.set(key, chain);
     try {
-      return await fn(params || {}, ctx);
+      await prev;
+      return await fn(p, ctx);
     } catch (err) {
-      const denied = err instanceof SecurityError;
-      return {
-        ok: false,
-        error: err.message,
-        ...(denied ? { denied: true } : {}),
-      };
+      return this._toolError(err);
+    } finally {
+      release();
+      if (this._writeChains.get(key) === chain) this._writeChains.delete(key);
     }
   }
 

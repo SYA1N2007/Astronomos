@@ -54,6 +54,13 @@ const UI = (() => {
   let mode = 'confirm';
 
   function open(opts) {
+    // 连点「删除」之类的按钮会开两次对话框；如果直接覆盖 resolver，
+    // 第一个 Promise 永远没人 resolve，调用方就卡在那儿了。
+    if (resolver) {
+      const old = resolver;
+      resolver = null;
+      old(mode === 'prompt' ? null : false);
+    }
     mode = opts.input ? 'prompt' : 'confirm';
     $('dialog-title').textContent = opts.title || (mode === 'prompt' ? '输入' : '确认');
     $('dialog-text').textContent = opts.text || '';

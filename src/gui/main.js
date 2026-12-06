@@ -229,6 +229,9 @@ function bootSession(entry) {
     providers: store,
     config: {
       memoryDir: entry.memoryDir,
+      // 不传的话所有会话都落到 'default' 快照栈，
+      // A 会话的 /undo 会还原 B 会话刚改过的文件。
+      sessionId: String(entry.id),
       workspaceRoot: process.cwd(),
       enableNativeTools: true,
       maxContextTokens: 32000,
@@ -403,7 +406,12 @@ function registerIpc() {
   ipcMain.handle('provider:remove', (_e, id) => {
     try {
       for (const s of sessions.values()) {
-        if (s.agent.providerId === id) s.agent.providerId = null;
+        if (s.agent.providerId === id) {
+          s.agent.providerId = null;
+          s.agent.modelName = s.agent.config.model;
+          s.agent.nativeTools = s.agent.config.enableNativeTools !== false;
+          s.agent.emit('modelchange', s.agent.getModelInfo());
+        }
       }
       return { ok: true, removed: store.remove(id) };
     } catch (err) { return { ok: false, error: err.message }; }

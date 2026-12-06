@@ -476,6 +476,9 @@ async function switchSession(id) {
 // ---------------------------------------------------------------- 写入审批
 
 let pendingApproval = null;
+// 两个会话同时请求写入审批时，只有一个弹窗。直接覆盖 pendingApproval
+// 会让第一个请求的 Promise 永远挂住（主进程要等 5 分钟超时）。排队处理。
+const approvalQueue = [];
 
 function renderDiff(text) {
   // 每行按首字符着色，其他内容一律当纯文本
@@ -489,6 +492,10 @@ function renderDiff(text) {
 }
 
 function showApproval(p) {
+  if (pendingApproval !== null) {
+    approvalQueue.push(p);
+    return;
+  }
   pendingApproval = p.id;
   $('approval-path').textContent = `${p.tool === 'write_file' ? '整文件写入' : '片段修改'} → ${p.path}`;
   const conflict = p.conflict;
@@ -508,6 +515,10 @@ function closeApproval(approved) {
     pendingApproval = null;
   }
   $('approval-mask').hidden = true;
+
+  // 弹窗腾出来了，把排队的下一个请求放出来
+  const next = approvalQueue.shift();
+  if (next) setTimeout(() => showApproval(next), 30);
 }
 
 $('approval-allow').addEventListener('click', () => closeApproval(true));
@@ -578,7 +589,9 @@ astro.onEvent(({ type, sessionId, payload }) => {
       if (showSteps) pushItem(sid, { kind: 'thinking', text: `已思考 · ${payload.text || ''}` });
       break;
     case 'tools:batch':
-      if (showSteps) pushItem(sid, { kind: 'group', count: payload.count, steps: [] });
+      if (showSteps) pushItem(sid, {
+        kind: 'group', count: payload.count, steps: [], indexById: {},
+      });
       break;
     case 'tool:start': {
       const groups = buf(sid).filter((x) => x.kind === 'group');
@@ -588,6 +601,10 @@ astro.onEvent(({ type, sessionId, payload }) => {
         ? `终端命令 · ${args.command || ''}`
         : `${payload.name} · ${compactArgs(args)}`;
       if (g) {
+        // 工具是 Promise.all 并行跑的，tool:end 按完成先后到。
+        // 记下 id → 步骤下标，否则结束标记会打到别的步骤上。
+        g.indexById = g.indexById || {};
+        g.indexById[payload.id] = g.steps.length;
         g.steps.push({ text: label, status: 'running' });
         if (isActive) schedulePatch();
       }
@@ -597,13 +614,15 @@ astro.onEvent(({ type, sessionId, payload }) => {
       const groups = buf(sid).filter((x) => x.kind === 'group');
       const g = groups[groups.length - 1];
       if (g?.steps.length) {
-        const step = g.steps[g.steps.length - 1];
-        step.status = payload.ok ? 'ok' : 'err';
-        step.text += `　${payload.duration ?? 0}ms`;
-        // 并行会话撞到同一个文件时标出来
+        const idx = g.indexById?.[payload.id] ?? g.steps.length - 1;
+        const step = g.steps[idx];
+        if (step) {
+          step.status = payload.ok ? 'ok' : 'err';
+          step.text += `　${payload.duration ?? 0}ms`;
         const c = payload.result?.conflict;
         if (c) step.text += `　⚠ 会话 #${c.sessionId} ${c.minutesAgo} 分钟前也改过`;
         if (isActive) schedulePatch();
+        }
       }
       refreshUndo();
       break;
@@ -913,8 +932,10 @@ $('undo-btn').addEventListener('click', async () => {
   await refreshUndo();
 });
 
-$('auto-approve').addEventListener('change', async (e) => {
-  await astro.setSettings({ autoApprove: e.target.checked });
+$('auto-approve').addEventListener('change', (e) => {
+  // 开关的文案是「写入前确认」，勾上 = 要确认 = autoApprove:false。
+  // 之前直接把 checked 写进 autoApprove，等于勾上反而关掉确认。
+  astro.setSettings({ autoApprove: !e.target.checked });
 });
 
 // ---------------------------------------------------------------- 主题

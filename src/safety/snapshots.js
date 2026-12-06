@@ -90,12 +90,17 @@ class SnapshotStore {
   constructor({ root, sessionId, maxBytes = DEFAULT_MAX_BYTES }) {
     this.root = path.join(root, '.astronomos', 'snapshots');
     this.sessionId = String(sessionId || 'default');
+    // Windows 文件名不允许 : \ / ? * " < > | 和控制字符。
+    // 子代理的 sessionId 形如 "1:sub-s1"，直接拿来当目录名会让 mkdir 抛 ENOENT，
+    // 结果就是子代理的所有写文件工具都失败（但报的是工具错误，很难查）。
+    // sessionId 本身保留原样，冲突提示里还要显示真实 id。
+    this.dirName = this.sessionId.replace(/[<>:"/\\|?*\u0000-\u001F]/g, '_') || 'default';
     this.maxBytes = maxBytes;
     this.indexFile = path.join(this.root, 'index.json');
   }
 
   _sessionDir() {
-    return path.join(this.root, this.sessionId);
+    return path.join(this.root, this.dirName);
   }
 
   _seq() {

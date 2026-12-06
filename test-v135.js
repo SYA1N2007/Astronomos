@@ -13,6 +13,9 @@ const { EventEmitter } = require('events');
 
 const { SubAgentManager } = require(path.join(__dirname, 'src', 'core', 'subagents.js'));
 const { TOOL_SCHEMAS } = require(path.join(__dirname, 'src', 'tools', 'schemas.js'));
+const { SnapshotStore } = require(path.join(__dirname, 'src', 'safety', 'snapshots.js'));
+const os = require('os');
+const fs = require('fs');
 
 let pass = 0, fail = 0;
 async function t(name, fn) {
@@ -213,6 +216,26 @@ function makeManager(overrides = {}) {
     await new Promise((r) => setTimeout(r, 120));
     assert.strictEqual(updates, 1, `100 条增量应合并成 1 条，实际 ${updates}`);
     await manager.closeAll();
+  });
+
+  await t('子代理的冒号 sessionId 不会让快照目录创建失败', async () => {
+    const root = path.join(os.tmpdir(), `astro-snap-test-${Date.now()}`);
+    fs.mkdirSync(root, { recursive: true });
+    try {
+      // Windows 文件名不允许 ":"，子代理 id 形如 1:sub-s1
+      const store = new SnapshotStore({ root, sessionId: '1:sub-s1' });
+      const target = path.join(root, 'a.txt');
+      fs.writeFileSync(target, 'old', 'utf-8');
+      const id = store.record({ absPath: target, before: 'old', existed: true, tool: 'edit_file' });
+      assert.ok(id, '快照应记录成功');
+      assert.strictEqual(store.sessionId, '1:sub-s1', '原始 id 要保留给冲突提示');
+      assert.ok(!store.dirName.includes(':'), '目录名必须已转义');
+      fs.writeFileSync(target, 'new', 'utf-8');
+      assert.strictEqual(store.undo(1).undone, 1);
+      assert.strictEqual(fs.readFileSync(target, 'utf-8'), 'old');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   await t('closeAll 关闭每个子代理的 MCP 连接', async () => {
