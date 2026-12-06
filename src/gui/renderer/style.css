@@ -205,11 +205,26 @@
   --shadow-btn: 0 1px 2px rgba(20,26,38,.14);
 }
 
+/* ---------------- 字体 ---------------- */
+/* 思源黑体（Noto Sans SC，SIL OFL 1.1），随应用打包，保证各平台中文一致。
+   unicode-range 限定只在中日韩字符上命中：英文继续走下面的 Segoe UI / Consolas，
+   不会被这款比例字体接管（代码块必须保持等宽）。 */
+@font-face {
+  font-family: "Astro CJK";
+  src: url("fonts/NotoSansSC-Regular.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  unicode-range:
+    U+2E80-2EFF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF,
+    U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF, U+20000-2FA1F;
+}
+
 /* ---------------- 基础 ---------------- */
 :root {
   --radius: 10px;
-  --font-sans: "IBM Plex Sans", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "Courier New", monospace;
+  --font-sans: "IBM Plex Sans", "Segoe UI", "Astro CJK", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "Courier New", "Astro CJK", monospace;
 }
 
 * { box-sizing: border-box; }

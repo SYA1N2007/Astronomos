@@ -1,6 +1,6 @@
 {
   "name": "personal-agent",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "description": "Open-source autonomous AI agent — CLI and desktop GUI",
   "main": "src/gui/main.js",
   "bin": {
