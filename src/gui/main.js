@@ -439,7 +439,12 @@ function registerIpc() {
     const rec = sessions.get(id);
     if (!rec) return { ok: false, error: '会话不存在' };
     const r = rec.agent.undo(1);
-    return { ok: r.undone > 0, ...r };
+    return {
+      ok: r.undone > 0,
+      ...(r.blocked ? { error: r.reason || '文件已被改动，撤销取消' } : {}),
+      ...(r.failed ? { error: r.reason || '撤销失败，已恢复到撤销前状态' } : {}),
+      ...r,
+    };
   });
   ipcMain.handle('agent:undo-depth', (_e, id) => sessions.get(id)?.agent.undoDepth() ?? 0);
 

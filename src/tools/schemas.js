@@ -34,7 +34,7 @@ const TOOL_SCHEMAS = [
     type: 'function',
     function: {
       name: 'edit_file',
-      description: 'Replace exact snippets in an existing file. Prefer this over write_file for any change to an existing file: it only sends the changed region, so it is safer and cheaper. Each search string must match exactly one place in the file. Include enough surrounding context to make it unique.',
+      description: 'Replace exact snippets in an existing file. Prefer this over write_file for any change to an existing file: it only sends the changed region, so it is safer and cheaper. Each search string must match exactly one place in the file. Include enough surrounding context to make it unique. If the result has undoable:false, tell the user this edit cannot be undone and why (undoReason).',
       parameters: {
         type: 'object',
         properties: {
@@ -71,7 +71,7 @@ const TOOL_SCHEMAS = [
     type: 'function',
     function: {
       name: 'write_file',
-      description: 'Create a new file, or overwrite an existing one entirely. Only use this for brand-new files; for edits to existing files use edit_file instead.',
+      description: 'Create a new file, or overwrite an existing one entirely. Only use this for brand-new files; for edits to existing files use edit_file instead. If the result has undoable:false, tell the user this write cannot be undone and why (undoReason).',
       parameters: {
         type: 'object',
         properties: {

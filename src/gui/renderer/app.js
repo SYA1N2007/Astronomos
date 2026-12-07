@@ -976,7 +976,12 @@ $('show-steps').addEventListener('change', (e) => { showSteps = e.target.checked
 
 $('undo-btn').addEventListener('click', async () => {
   const r = await astro.undo(activeId);
-  if (!r.ok) return;
+  if (!r.ok) {
+    // 冲突或写失败时必须让用户知道，不能静默——否则用户以为撤销成功
+    if (r.error) UI.toast(r.error, 'err');
+    await refreshUndo();
+    return;
+  }
   const names = r.results.map((x) => x.path.split(/[\\/]/).pop()).join('、');
   pushItem(activeId, { kind: 'info', text: `已撤销：${names}（${r.results[0]?.action === 'deleted' ? '删除新建文件' : '还原原内容'}）` });
   await refreshUndo();

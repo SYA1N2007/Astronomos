@@ -841,6 +841,11 @@ class App {
         const depth = a.undoDepth();
         if (!depth) { this._pushInfo('这个会话没有可撤销的文件改动'); break; }
         const r = a.undo(n);
+        if (r.blocked || r.failed) {
+          // 整批没执行：只报原因，逐条列「失败」会盖住真正的问题
+          this._pushInfo(r.reason || '撤销未执行');
+          break;
+        }
         for (const item of r.results) {
           const verb = item.action === 'restored' ? '已还原' : item.action === 'deleted' ? '已删除' : '失败';
           this._pushInfo(`${verb} ${item.path}${item.error ? '（' + item.error + '）' : ''}`);

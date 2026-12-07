@@ -636,6 +636,9 @@ class Agent extends EventEmitter {
       this.emit('info', {
         text: `已撤销 ${r.undone} 次写入：${r.results.map((x) => path.basename(x.path)).join('、')}`,
       });
+    } else if (r.blocked || r.failed) {
+      // 整批阻断或失败也要告诉用户，不能静默
+      this.emit('info', { text: r.reason || '撤销未执行' });
     }
     return r;
   }

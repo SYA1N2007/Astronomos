@@ -118,6 +118,8 @@ Every write is snapshotted before it lands, so a bad edit is recoverable without
 
 Snapshots live in `.astronomos/snapshots/<session>/` and are session-scoped: undoing in one task never touches another task's files. The directory is gitignored.
 
+Undo is transactional. Before restoring anything it hashes each file and compares it with the content recorded after the write; if a file changed since then — you edited it by hand, or another tool touched it — the whole batch is cancelled and nothing is overwritten. If a restore fails halfway, the files already reverted are put back, so you never end up with a half-applied state. Files that cannot be snapshotted (over 2 MB, or binary) are written but report `undoable: false`, and the agent is told to say so.
+
 In the GUI, editing an existing file shows a diff first and waits for approval. Creating a new file does not prompt — there is nothing to overwrite. Turn the prompt off in **Settings → 通用 → 写入前确认**; snapshots still happen, so undo keeps working.
 
 ### Parallel Session Conflicts

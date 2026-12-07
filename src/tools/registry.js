@@ -185,10 +185,20 @@ class ToolRegistry {
       }
     }
 
-    const snapshotId = this.snapshots?.record({ absPath, before, existed, tool }) ?? null;
+    // afterHash 要在写盘前算：撤销时用哈希校验文件有没有被外部改动。
+    // recordWithStatus 的 skipped 必须透传，否则大文件/二进制写入会静默变成不可撤销。
+    const snap = this.snapshots
+      ? this.snapshots.recordWithStatus({ absPath, before, after, existed, tool })
+      : { id: null, skipped: 'no_snapshots' };
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
     fs.writeFileSync(absPath, after, 'utf-8');
-    return { ok: true, snapshotId, conflict };
+    return {
+      ok: true,
+      snapshotId: snap.id,
+      undoable: !snap.skipped,
+      ...(snap.skipped ? { undoReason: snap.skipped } : {}),
+      conflict,
+    };
   }
 
   _registerDefaults() {
@@ -324,6 +334,8 @@ class ToolRegistry {
       added: diff.added,
       removed: diff.removed,
       snapshotId: commit.snapshotId,
+      undoable: commit.undoable,
+      ...(commit.undoReason ? { undoReason: commit.undoReason } : {}),
       ...(commit.conflict ? { conflict: commit.conflict } : {}),
     };
   }
@@ -368,6 +380,8 @@ class ToolRegistry {
       path: displayPath(abs, this.policy),
       bytes,
       snapshotId: commit.snapshotId,
+      undoable: commit.undoable,
+      ...(commit.undoReason ? { undoReason: commit.undoReason } : {}),
       ...(commit.conflict ? { conflict: commit.conflict } : {}),
     };
   }
