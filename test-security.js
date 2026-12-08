@@ -19,6 +19,8 @@ const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'astronomos-sec-out-'));
 
 fs.mkdirSync(path.join(workspace, 'src'), { recursive: true });
 fs.writeFileSync(path.join(workspace, 'src', 'a.js'), 'const secret = 42;\nconst other = 1;\n');
+fs.writeFileSync(path.join(workspace, 'run.js'), 'console.log(1 + 1);\n');
+fs.writeFileSync(path.join(workspace, 'big.js'), 'console.log("x".repeat(500));\n');
 fs.writeFileSync(path.join(workspace, '.env'), 'LLM_API_KEY=sk-real-1234567890abcdef');
 fs.mkdirSync(path.join(workspace, '.git'), { recursive: true });
 fs.writeFileSync(path.join(workspace, '.git', 'config'), '[core]\n');
@@ -52,7 +54,9 @@ async function main() {
   test('工作区外绝对路径被拒绝', () => {
     assert.throws(() => resolveSafePath(path.join(outside, 'secret.txt'), policy), SecurityError);
   });
-  test('.env 被拒绝', () => assert.throws(() => resolveSafePath('.env', policy), SecurityError));
+  test('.env 路径可解析（内容由敏感能力层脱敏）', () => {
+    assert.strictEqual(resolveSafePath('.env', policy), path.join(workspace, '.env'));
+  });
   test('.git/config 被拒绝', () => assert.throws(() => resolveSafePath('.git/config', policy), SecurityError));
 
   console.log('文件工具');
@@ -67,10 +71,12 @@ async function main() {
     assert.strictEqual(r.ok, false);
     assert.strictEqual(r.denied, true);
   });
-  test('read_file 拒绝 .env', async () => {
+  test('read_file 对 .env 脱敏，不泄露 value', async () => {
     const r = await tools.execute('read_file', { path: '.env' });
-    assert.strictEqual(r.ok, false);
-    assert.strictEqual(r.denied, true);
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.redacted, true);
+    assert.ok(r.content.includes('LLM_API_KEY'));
+    assert.ok(!r.content.includes('sk-real-1234567890abcdef'));
   });
   test('write_file 拒绝越界', async () => {
     const r = await tools.execute('write_file', { path: path.join(outside, 'pwned.txt'), content: 'x' });
@@ -137,12 +143,20 @@ async function main() {
     const r = await tools.execute('exec_command', { command: 'node', args: '--version' });
     assert.strictEqual(r.ok, false);
   });
-  test('正常命令可执行', async () => {
+  test('执行脚本文件正常（内联代码默认拒绝）', async () => {
     const r = await tools.execute('exec_command', {
-      command: 'node', args: ['-e', 'console.log(1+1)'], cwd: '.',
+      command: 'node', args: ['run.js'], cwd: '.',
     });
     assert.strictEqual(r.ok, true);
     assert.ok(r.output.includes('2'));
+  });
+
+  test('node -e 内联代码默认拒绝', async () => {
+    const r = await tools.execute('exec_command', {
+      command: 'node', args: ['-e', 'console.log(1+1)'], cwd: '.',
+    });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.denied, true);
   });
   test('命令 cwd 不能越界', async () => {
     const r = await tools.execute('exec_command', {
@@ -172,10 +186,13 @@ async function main() {
     assert.strictEqual(r.ok, false);
     assert.strictEqual(r.denied, true);
   });
-  test('search_code 不读 .env', async () => {
+  test('search_code 搜 .env 时只给字段名，不泄露 value', async () => {
     const r = await tools.execute('search_code', { dir: '.', pattern: 'LLM_API_KEY', include: '*' });
     assert.strictEqual(r.ok, true);
-    assert.strictEqual(r.matches.length, 0);
+    assert.ok(r.matches.length > 0, '应能搜到配置项存在');
+    const hit = r.matches.find((m) => m.includes('.env'));
+    assert.ok(hit, '应包含 .env 的匹配');
+    assert.ok(!hit.includes('sk-real-'), '不能泄露密钥值');
   });
 
   console.log('资源上限');
@@ -183,7 +200,7 @@ async function main() {
     const smallPolicy = loadPolicy({ workspaceRoot: workspace, maxOutputChars: 20 });
     const t = new ToolRegistry(smallPolicy);
     const r = await t.execute('exec_command', {
-      command: 'node', args: ['-e', 'console.log("x".repeat(500))'],
+      command: 'node', args: ['big.js'],
     });
     assert.strictEqual(r.ok, true);
     assert.ok(r.output.length <= 20);

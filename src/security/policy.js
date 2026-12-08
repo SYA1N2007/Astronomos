@@ -8,6 +8,7 @@
  */
 
 const path = require('path');
+const { DEFAULT_CAPS, normalizeMode } = require('./capabilities');
 
 function envBool(name, fallback) {
   const v = process.env[name];
@@ -43,12 +44,13 @@ const DEFAULT_BLOCKED_COMMANDS = [
   'shutdown', 'taskkill', 'reg', 'regedit', 'net', 'sc',
 ];
 
-/** 工作区内禁止工具触碰的路径（glob 风格，相对工作区根） */
+/**
+ * 工作区内禁止工具触碰的路径（glob 风格，相对工作区根）。
+ * .env 不再在这里无条件拒绝：它由 sensitiveCaps.secretPaths 管，
+ * deny 档也能脱敏读取（保留字段名、打掉 value），这样"检查配置有没有配齐"
+ * 这个正当需求不会被安全策略砍掉。
+ */
 const DEFAULT_DENIED_PATHS = [
-  '.env',
-  '.env.*',
-  '**/.env',
-  '**/.env.*',
   '.git/**',
   '**/.git/**',
 ];
@@ -104,7 +106,17 @@ function loadPolicy(overrides = {}) {
     commandTimeoutMs: envNumber('AGENT_COMMAND_TIMEOUT', 30000),
     maxPatternChars: 200,
 
+    // 第三维：敏感能力，独立于文件范围和 shell 模式
+    sensitiveCaps: { ...DEFAULT_CAPS },
+
     ...overrides,
+  };
+
+  const caps = policy.sensitiveCaps || {};
+  policy.sensitiveCaps = {
+    secretPaths: normalizeMode(caps.secretPaths),
+    inlineCode: normalizeMode(caps.inlineCode),
+    network: normalizeMode(caps.network),
   };
 
   // permissionMode 由实际生效的 allowOutsideWorkspace 推导，避免两个字段打架
@@ -120,4 +132,5 @@ module.exports = {
   DEFAULT_ALLOWED_COMMANDS,
   DEFAULT_BLOCKED_COMMANDS,
   DEFAULT_DENIED_PATHS,
+  DEFAULT_CAPS,
 };

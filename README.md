@@ -122,6 +122,25 @@ Undo is transactional. Before restoring anything it hashes each file and compare
 
 In the GUI, editing an existing file shows a diff first and waits for approval. Creating a new file does not prompt — there is nothing to overwrite. Turn the prompt off in **Settings → 通用 → 写入前确认**; snapshots still happen, so undo keeps working.
 
+### Sensitive Capabilities
+
+Model output is untrusted: an API relay can forge tool calls to read secrets and send them out. Permissions are therefore three independent, orthogonal dimensions:
+
+- **File scope** — workspace only / full access
+- **Shell mode** — off / on
+- **Sensitive capabilities** — secret paths / inline code / network, each `deny` (default), `ask` or `allow`
+
+All three sensitive capabilities default to `deny` and **cannot be requested by the model**. There is no approval dialog it can trigger — approval fatigue is itself an attack. You change them only in **Settings → 通用 → 敏感能力**, or with `/caps <secret|inline|network|all> <deny|allow>` in the CLI. In the GUI, "全部允许" (expert mode) asks for confirmation, applies to the current session only, and is shown as a red chip in the top bar until the session closes.
+
+Details:
+
+- Private keys, browser cookies and wallets are never returned in plain text, even at `allow` — only a placeholder is shown.
+- `.env` and config files at `deny` are still readable but redacted: key names remain, values become `***`. Checking "is this setting present?" keeps working; stealing the value does not.
+- `node -e`, `python -c`, `npx` and similar inline code are blocked by default. Put the code in a script file inside the workspace and run that instead — it is visible and auditable.
+- Network tools (`curl`, `wget`, `Invoke-WebRequest`, …) are blocked by default.
+- Denied and allowed capability checks are appended to `.astronomos/capabilities.log` in the workspace.
+- Sub-agents inherit the parent session's capabilities and cannot widen them.
+
 ### Parallel Session Conflicts
 
 Because tasks run in parallel, two sessions can touch the same file. When a session writes a file another session changed in the last 10 minutes, the write is flagged in the step list (GUI) or with a warning line (CLI), and the approval dialog calls it out before you accept.

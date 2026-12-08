@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld('astro', {
   providerRemove: (id) => ipcRenderer.invoke('provider:remove', id),
   setPermission: (id, mode) => ipcRenderer.invoke('agent:permission', { id, mode }),
   setShell: (id, enabled) => ipcRenderer.invoke('agent:shell', { id, enabled }),
+  setCaps: (id, caps) => ipcRenderer.invoke('agent:caps', { id, caps }),
   uninstallInfo: () => ipcRenderer.invoke('app:uninstall-info'),
   uninstall: () => ipcRenderer.invoke('app:uninstall'),
   appInfo: () => ipcRenderer.invoke('app:info'),

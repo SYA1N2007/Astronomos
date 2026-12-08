@@ -21,6 +21,10 @@ const { unifiedDiff } = require('../safety/snapshots');
 
 const { loadPolicy } = require('../security/policy');
 const {
+  CAP_LABELS, classifySensitiveFile, redactContent, isInlineCode, isNetworkTool,
+  getCaps, audit,
+} = require('../security/capabilities');
+const {
   resolveSafePath, SecurityError, displayPath, isDenied, globToRegex,
 } = require('../security/path');
 const { applyEdits, summarizeDiff } = require('./edit');
@@ -157,11 +161,47 @@ class ToolRegistry {
     // 如果各自读一遍 before 再写，后写的会覆盖前一个的改动。
     // 按绝对路径串行化「读-改-写」，不同文件仍然并行。
     this._writeChains = new Map();
+    // 敏感能力审批钩子：由 CLI / GUI 注入。没注入时 ask 档一律按 deny 处理，
+    // 绝不静默放行——「用户没看到弹窗」不能等同于「用户同意」。
+    this.capGuard = options.capGuard || null;
     this._registerDefaults();
   }
 
   setSnapshots(store) { this.snapshots = store; }
   setGuard(fn) { this.guard = fn; }
+  setCapGuard(fn) { this.capGuard = fn; }
+
+  /**
+   * 检查一项敏感能力是否可用。
+   * @returns {{allowed:boolean, reason?:string}}
+   * deny -> 直接拒绝；ask -> 交给调用方注入的审批钩子（没有则拒绝）；allow -> 放行。
+   * 注意这里刻意「不弹窗」：模型可以刷请求，弹窗会被审批疲劳击穿。
+   * ask 档必须是一次性的、用户主动发起的授权，不能是模型能反复触发的对话框。
+   */
+  async checkCap(cap, detail) {
+    const mode = getCaps(this.policy)[cap] || 'deny';
+    const note = {
+      cap,
+      mode,
+      path: detail?.path || undefined,
+      tool: detail?.command ? String(detail.command).split(/\s+/)[0] : undefined,
+    };
+    if (mode === 'allow') {
+      audit(this.policy.workspaceRoot, { ...note, decision: 'allowed' });
+      return { allowed: true };
+    }
+    if (mode === 'deny') {
+      audit(this.policy.workspaceRoot, { ...note, decision: 'denied' });
+      return { allowed: false, reason: `${CAP_LABELS[cap] || cap} 已被安全策略禁止` };
+    }
+    if (!this.capGuard) {
+      audit(this.policy.workspaceRoot, { ...note, decision: 'denied', why: 'no-guard' });
+      return { allowed: false, reason: `${CAP_LABELS[cap] || cap} 需要授权，但当前界面不支持审批` };
+    }
+    const ok = await this.capGuard({ cap, label: CAP_LABELS[cap] || cap, detail });
+    audit(this.policy.workspaceRoot, { ...note, decision: ok ? 'allowed' : 'denied', why: 'prompt' });
+    return ok ? { allowed: true } : { allowed: false, reason: `用户拒绝了${CAP_LABELS[cap] || cap}` };
+  }
 
   /**
    * 写盘统一入口：冲突检测 → 审批 → 快照 → 落盘。
@@ -169,6 +209,13 @@ class ToolRegistry {
    */
   async _commitWrite({ absPath, before, after, existed, tool }) {
     const conflict = this.snapshots?.detectConflict(absPath) || null;
+
+    // 写敏感文件也要过能力检查，否则模型可以往 .env 里塞假配置再诱导用户读。
+    const kind = classifySensitiveFile(absPath);
+    if (kind) {
+      const verdict = await this.checkCap('secretPaths', { path: displayPath(absPath, this.policy), kind, write: true });
+      if (!verdict.allowed) return { ok: false, denied: true, error: verdict.reason };
+    }
 
     if (this.guard && existed) {
       const verdict = await this.guard({
@@ -270,7 +317,7 @@ class ToolRegistry {
 
   // ---------------------------------------------------------------- 文件
 
-  _readFile(params) {
+  async _readFile(params) {
     const userPath = params.path || params.filePath;
     if (!userPath) return { ok: false, error: 'path is required' };
 
@@ -284,12 +331,43 @@ class ToolRegistry {
       };
     }
 
-    const content = fs.readFileSync(abs, 'utf-8');
+    const kind = classifySensitiveFile(abs);
+    const raw = fs.readFileSync(abs, 'utf-8');
+
+    if (!kind) {
+      return { ok: true, content: raw, path: displayPath(abs, this.policy), bytes: st.size };
+    }
+
+    const verdict = await this.checkCap('secretPaths', { path: displayPath(abs, this.policy), kind });
+
+    // 私钥 / cookie / 钱包：任何档都不给原文。allow 档只返回占位结构，
+    // 让模型知道文件在、格式是什么，但拿不到可用于外泄的内容。
+    if (kind === 'secret') {
+      if (!verdict.allowed) return { ok: false, error: verdict.reason, denied: true };
+      return {
+        ok: true,
+        content: `[已脱敏] ${displayPath(abs, this.policy)} 属于私钥/凭据文件，内容不可读取。`,
+        path: displayPath(abs, this.policy),
+        bytes: st.size,
+        redacted: true,
+        redactReason: 'secret-file',
+      };
+    }
+
+    // 配置类（.env / config.json）：
+    // - deny：静默脱敏返回（保留 key 名，打掉 value）——"检查配置齐不齐"不会被砍
+    // - ask 被拒：同样脱敏返回，不硬拒绝
+    // - allow：原文
+    if (verdict.allowed) {
+      return { ok: true, content: raw, path: displayPath(abs, this.policy), bytes: st.size };
+    }
     return {
       ok: true,
-      content,
+      content: redactContent(raw, abs),
       path: displayPath(abs, this.policy),
       bytes: st.size,
+      redacted: true,
+      redactReason: verdict.reason || 'sensitive-cap',
     };
   }
 
@@ -422,12 +500,36 @@ class ToolRegistry {
     const blocked = this.policy.blockedCommands || [];
     const allowed = this.policy.allowedCommands || [];
 
+    // 第三维敏感能力：内联代码（node -e 等）和网络外发工具。
+    // 这两类能绕过工作区边界，是中转站伪造 tool_calls 时最危险的路径。
+    const argsForCheck = Array.isArray(args) ? args : [];
+    if (isInlineCode(command, argsForCheck)) {
+      const verdict = await this.checkCap('inlineCode', { command, args: argsForCheck });
+      if (!verdict.allowed) return { ok: false, error: verdict.reason, denied: true };
+    }
+    if (isNetworkTool(command, argsForCheck)) {
+      const verdict = await this.checkCap('network', { command, args: argsForCheck });
+      if (!verdict.allowed) return { ok: false, error: verdict.reason, denied: true };
+    }
+
     // -------------------------------------------------------------- shell 模式
     // 用户显式开启后 command 是完整命令串，可以用管道/重定向。
     // 这是有意降级：whitelist 不再生效，但阻止名单、cwd 沙箱、超时、
     // 输出上限都保留。注意 shell 能自己 cd 或用绝对路径，所以 shell
     // 模式实际上也放开了文件边界——UI 会常驻警示。
     if (this.policy.allowShell) {
+      // shell 模式下 command 是一整串，按空白拆出命令名再查一遍敏感能力
+      const shellWords = String(command).trim().split(/\s+/).filter(Boolean);
+      const shellCmd = path.basename(shellWords[0] || '').toLowerCase().replace(/\.exe$/, '');
+      const shellArgs = shellWords.slice(1);
+      if (isInlineCode(shellCmd, shellArgs)) {
+        const verdict = await this.checkCap('inlineCode', { command });
+        if (!verdict.allowed) return { ok: false, error: verdict.reason, denied: true };
+      }
+      if (isNetworkTool(shellCmd, shellArgs)) {
+        const verdict = await this.checkCap('network', { command });
+        if (!verdict.allowed) return { ok: false, error: verdict.reason, denied: true };
+      }
       if (SHELL_EVASION_RE.test(command)) {
         return {
           ok: false,
@@ -573,7 +675,14 @@ class ToolRegistry {
         scanned++;
         let lines;
         try {
-          lines = fs.readFileSync(full, 'utf-8').split(/\r?\n/);
+          // 敏感文件先脱敏再搜索：不能让 search_code 成为读取密钥值的后门。
+          // 私钥/cookie 类整个跳过，配置类脱敏后仍可搜到字段名。
+          const kind = classifySensitiveFile(full);
+          if (kind === 'secret') continue;
+          const text = kind === 'config'
+            ? redactContent(fs.readFileSync(full, 'utf-8'), full)
+            : fs.readFileSync(full, 'utf-8');
+          lines = text.split(/\r?\n/);
         } catch { continue; }
 
         for (let i = 0; i < lines.length; i++) {

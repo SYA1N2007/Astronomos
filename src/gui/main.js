@@ -143,6 +143,28 @@ function emit(type, sessionId, payload) {
   }
 }
 
+/** 敏感能力 ask 档的确认框。一次一议，绝不记住授权。 */
+async function confirmCap({ cap, label, detail }) {
+  if (!win || win.isDestroyed()) return false;
+  const lines = [
+    `请求能力：${label}`,
+    detail?.path ? `目标：${detail.path}` : '',
+    detail?.command ? `命令：${detail.command}` : '',
+    '',
+    '这只授权这一次操作，不改变设置里的默认值。',
+  ].filter(Boolean).join('\n');
+  const r = await dialog.showMessageBox(win, {
+    type: 'warning',
+    buttons: ['拒绝', '仅这次允许'],
+    defaultId: 0,
+    cancelId: 0,
+    title: '敏感能力授权',
+    message: `${label} 当前被安全策略拦截`,
+    detail: lines,
+  });
+  return r.response === 1;
+}
+
 function bind(sessionId, agent) {
   const updated = () => {
     const rec = sessions.get(sessionId);
@@ -151,7 +173,7 @@ function bind(sessionId, agent) {
   for (const type of [
     'assistant:start', 'assistant:delta', 'assistant:end', 'assistant:rewrite',
     'thinking', 'tools:batch', 'tool:start', 'tool:end',
-    'permission', 'shellmode', 'modelchange', 'info', 'error', 'retry',
+    'permission', 'shellmode', 'caps', 'modelchange', 'info', 'error', 'retry',
     'context', 'compaction',
   ]) {
     agent.on(type, (p) => emit(type, sessionId, p || {}));
@@ -188,6 +210,9 @@ function makeSubAgent(parentId, childId, task) {
   if (parent) {
     agent.setPermissionMode(parent.getPermissionMode());
     agent.setShellMode(parent.getShellMode());
+    // 敏感能力必须继承，否则子代理会从这里绕过父会话的授权边界
+    agent.setCaps(parent.getCaps());
+    agent.setCapGuard((req) => confirmCap(req));
     const info = parent.getModelInfo();
     try { agent.useProvider(info.providerId); agent.useModel(info.model); } catch { /* 用默认模型 */ }
   }
@@ -259,6 +284,10 @@ function bootSession(entry) {
     });
   });
 
+  // 敏感能力：默认取设置里的值（用户主动配置），会话级覆盖；ask 档走原生确认框。
+  agent.setCaps(appSettings.caps || {});
+  agent.setCapGuard((req) => confirmCap(req));
+
   const restored = agent.restoreSession();
 
   // 一个会话一个子代理管理器。工具闭包捕获这个 manager，
@@ -306,6 +335,7 @@ function sessionList() {
     model: s.agent.getModelInfo(),
     permission: s.agent.getPermissionMode(),
     shell: !!s.agent.getShellMode(),
+    caps: s.agent.getCaps(),
     subagents: s.manager.list(),
   }));
 }
@@ -429,6 +459,19 @@ function registerIpc() {
     try { sessions.get(id)?.agent.setShellMode(!!enabled); return { ok: true }; }
     catch (err) { return { ok: false, error: err.message }; }
   });
+
+  // 会话级敏感能力：不写盘，关掉会话就没了。
+  ipcMain.handle('agent:caps', (_e, { id, caps }) => {
+    try {
+      const agent = sessions.get(id)?.agent;
+      if (!agent) return { ok: false, error: '会话不存在' };
+      return { ok: true, caps: agent.setCaps(caps || {}) };
+    } catch (err) { return { ok: false, error: err.message }; }
+  });
+
+  // 渲染层可以主动请求授权确认（例如测试或设置预览）；
+  // 工具执行时的 ask 档直接走 confirmCap，不经过渲染层，避免被模型伪造。
+  ipcMain.handle('cap:confirm', async (_e, req) => confirmCap(req || {}));
   ipcMain.handle('app:open-external', (_e, url) => shell.openExternal(url));
   // 版本号只有一个来源：package.json。界面上的 vX.Y.Z 从这里取，不再手写
   ipcMain.handle('app:info', () => ({
@@ -465,10 +508,19 @@ function registerIpc() {
     autoApprove: !!appSettings.autoApprove,
     theme: appSettings.theme || 'starlight',
     icon: appSettings.icon || 'trails',
+    caps: {
+      secretPaths: appSettings.caps?.secretPaths || 'deny',
+      inlineCode: appSettings.caps?.inlineCode || 'deny',
+      network: appSettings.caps?.network || 'deny',
+    },
   }));
   ipcMain.handle('settings:set', (_e, patch) => {
     appSettings = { ...appSettings, ...patch };
     writeSettings(appSettings);
+    // 设置里的敏感能力是"默认档"，立即应用到所有会话（除了已被会话级覆盖的）。
+    if (patch && patch.caps) {
+      for (const s of sessions.values()) s.agent.setCaps(patch.caps);
+    }
     if (patch && patch.theme) {
       applyNativeTheme(patch.theme);
       applyTitleBar(patch.theme);

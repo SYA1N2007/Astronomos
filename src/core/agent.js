@@ -40,6 +40,7 @@ const { loadAll, parseFrontmatter } = require('../plugins/loader');
 const mcpPool = require('../plugins/mcp-pool');
 const { applyPermissionMode, setShellEnabled, loadPolicy, PERMISSION_MODES } = require('../security/policy');
 const { resolveSafePath, displayPath } = require('../security/path');
+const { getCaps, setCaps } = require('../security/capabilities');
 const fs = require('fs');
 const path = require('path');
 const { ProviderStore } = require('../providers/store');
@@ -587,6 +588,24 @@ class Agent extends EventEmitter {
 
   toggleShellMode() {
     return this.setShellMode(!this.getShellMode());
+  }
+
+  // ---------------------------------------------------------- 敏感能力（第三维）
+  // 会话级：随 Agent 实例销毁，不写盘。设置面板里的默认值另有一套持久化。
+
+  getCaps() {
+    return getCaps(this.tools.policy);
+  }
+
+  /** patch 形如 { secretPaths: 'deny'|'ask'|'allow', ... } */
+  setCaps(patch) {
+    const caps = setCaps(this.tools.policy, patch);
+    this.emit('caps', { caps });
+    return caps;
+  }
+
+  setCapGuard(fn) {
+    this.tools.setCapGuard(fn);
   }
 
   // ---------------------------------------------------------- 模型 / 提供商

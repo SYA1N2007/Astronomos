@@ -55,6 +55,10 @@
             <svg class="ico ico-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5l4 3.5-4 3.5M8.5 12h5"/></svg>
             <span id="shell-label">shell 关</span>
           </button>
+          <button id="caps-btn" class="chip caps-chip" title="敏感能力：点击打开设置">
+            <svg class="ico ico-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2l5 2v4c0 3-2 5-5 6-3-1-5-3-5-6V4l5-2z"/><path d="M5.5 8l1.8 1.8L10.8 6"/></svg>
+            <span id="caps-label">能力受限</span>
+          </button>
         </div>
       </header>
 
@@ -211,6 +215,34 @@
           <div class="setting-row">
             <div><b>权限与 shell 模式</b><p class="muted">每个会话各自独立，顶部按钮只影响当前会话</p></div>
             <span class="muted">按会话</span>
+          </div>
+
+          <div class="setting-section">
+            <div class="setting-section-head">
+              <div><b>敏感能力</b><p class="muted">独立于文件范围与 shell。默认全部拒绝，模型无法申请，只能你在这里主动开启</p></div>
+            </div>
+            <div class="setting-row cap-row">
+              <div><b>敏感路径读取</b><p class="muted">私钥、凭据、浏览器数据永不出原文；.env 等配置在拒绝档仍可读，但值打码</p></div>
+              <select id="cap-secretPaths" aria-label="敏感路径读取">
+                <option value="deny">拒绝</option><option value="ask">询问</option><option value="allow">允许</option>
+              </select>
+            </div>
+            <div class="setting-row cap-row">
+              <div><b>内联代码执行</b><p class="muted">node -e / python -c / npx 等；建议改为执行工作区里的脚本文件</p></div>
+              <select id="cap-inlineCode" aria-label="内联代码执行">
+                <option value="deny">拒绝</option><option value="ask">询问</option><option value="allow">允许</option>
+              </select>
+            </div>
+            <div class="setting-row cap-row">
+              <div><b>网络外发</b><p class="muted">curl / wget 等；关闭后模型无法把内容发到外部</p></div>
+              <select id="cap-network" aria-label="网络外发">
+                <option value="deny">拒绝</option><option value="ask">询问</option><option value="allow">允许</option>
+              </select>
+            </div>
+            <div class="setting-row cap-row">
+              <div><b>专家模式</b><p class="muted" id="expert-hint">一次性把三项都设为允许，仅对当前会话生效，关掉会话自动恢复</p></div>
+              <button id="expert-btn" class="danger-btn" type="button">全部允许</button>
+            </div>
           </div>
           <div class="setting-row danger-row">
             <div><b>卸载</b><p class="muted" id="uninstall-hint">调用系统卸载器，保留 ~/.astronomos 里的配置</p></div>

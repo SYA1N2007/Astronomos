@@ -65,6 +65,10 @@ const SUB_STATUS = {
   running: '运行中', done: '完成', error: '失败', aborted: '已取消',
 };
 
+const CAP_LABELS = {
+  secretPaths: '敏感路径读取', inlineCode: '内联代码执行', network: '网络外发',
+};
+
 function updateSubagentBadge() {
   const list = subagentsOf(activeId);
   const badge = $('subagent-count');
@@ -465,6 +469,20 @@ function paintMode(s) {
   $('shell-label').textContent = shellOn ? 'shell 开' : 'shell 关';
   $('shell-btn').classList.toggle('on', shellOn);
   $('shell-btn').title = shellOn ? '当前：shell 开，点击关闭' : '当前：shell 关，点击开启';
+
+  // 敏感能力状态：常驻显示，避免忘了自己开着专家模式
+  const caps = s?.caps || {};
+  const allowed = ['secretPaths', 'inlineCode', 'network'].filter((k) => caps[k] === 'allow');
+  const chip = $('caps-btn');
+  if (!chip) return;
+  const label = allowed.length
+    ? `已放开 ${allowed.length} 项`
+    : '能力受限';
+  $('caps-label').textContent = label;
+  chip.classList.toggle('danger', allowed.length > 0);
+  chip.title = allowed.length
+    ? `敏感能力已放开：${allowed.map((k) => CAP_LABELS[k]).join('、')}。点此到设置里收回。`
+    : '敏感能力默认全部拒绝。点此到设置里查看。';
 }
 
 function updateTopbar() {
@@ -504,6 +522,8 @@ async function refreshUndo() {
 async function loadSessions() {
   sessions = await astro.sessionList();
   if (!activeId || !sessions.some((s) => s.id === activeId)) activeId = sessions[0]?.id ?? null;
+  const active = sessions.find((x) => x.id === activeId);
+  if (active?.caps) paintCaps(active.caps);
   renderSessions();
 }
 
@@ -716,6 +736,12 @@ astro.onEvent(({ type, sessionId, payload }) => {
       if (s) Object.assign(s, payload);
       if (isActive) updateTopbar();
       renderSessions();
+      break;
+    }
+    case 'caps': {
+      const s = sessions.find((x) => x.id === sid);
+      if (s) s.caps = payload.caps;
+      if (isActive) updateTopbar();
       break;
     }
     case 'modelchange': {
@@ -1005,6 +1031,70 @@ $('auto-approve').addEventListener('change', (e) => {
   astro.setSettings({ autoApprove: !e.target.checked });
 });
 
+// ---------------------------------------------------------------- 敏感能力
+const CAP_KEYS = ['secretPaths', 'inlineCode', 'network'];
+
+function paintCaps(caps) {
+  for (const k of CAP_KEYS) {
+    const el = $(`cap-${k}`);
+    if (el) el.value = caps?.[k] || 'deny';
+  }
+  const allowed = CAP_KEYS.filter((k) => caps?.[k] === 'allow');
+  const btn = $('expert-btn');
+  if (btn) btn.textContent = allowed.length === CAP_KEYS.length ? '收回授权' : '全部允许';
+  const hint = $('expert-hint');
+  if (hint) {
+    hint.textContent = allowed.length === CAP_KEYS.length
+      ? '当前会话已放开全部三项；关掉会话自动恢复。点「收回授权」立即恢复。'
+      : '一次性把三项都设为允许，仅对当前会话生效，关掉会话自动恢复';
+  }
+}
+
+for (const k of CAP_KEYS) {
+  $(`cap-${k}`)?.addEventListener('change', async (e) => {
+    // 写到设置 = 持久默认；同时应用到所有会话
+    const r = await astro.setSettings({ caps: { [k]: e.target.value } });
+    if (r?.ok) {
+      const s = sessions.find((x) => x.id === activeId);
+      if (s) s.caps = { ...(s.caps || {}), [k]: e.target.value };
+      updateTopbar();
+    }
+  });
+}
+
+$('caps-btn')?.addEventListener('click', () => {
+  $('settings-mask')?.removeAttribute('hidden');
+  paintCaps(sessions.find((x) => x.id === activeId)?.caps);
+});
+
+$('expert-btn')?.addEventListener('click', async () => {
+  const current = sessions.find((x) => x.id === activeId)?.caps || {};
+  const isAll = CAP_KEYS.every((k) => current[k] === 'allow');
+  if (isAll) {
+    const r = await astro.setCaps(activeId, {
+      secretPaths: 'deny', inlineCode: 'deny', network: 'deny',
+    });
+    if (r?.ok) paintCaps(r.caps);
+    return;
+  }
+  // 二次确认：明确告知哪些防护会失效
+  const ok = await UI.confirm({
+    title: '开启专家模式',
+    text: '以下防护将在当前会话内失效：\n\n'
+      + '• 敏感路径读取（私钥、.env、浏览器数据）\n'
+      + '• 内联代码执行（node -e / python -c / npx）\n'
+      + '• 网络外发（curl / wget 等）\n\n'
+      + '中转站伪造的 tool_calls 将能读取并外发这些信息。\n'
+      + '仅对当前会话生效，关掉会话自动恢复。确定开启？',
+    okText: '开启（仅本会话）', danger: true,
+  });
+  if (!ok) return;
+  const r = await astro.setCaps(activeId, {
+    secretPaths: 'allow', inlineCode: 'allow', network: 'allow',
+  });
+  if (r?.ok) paintCaps(r.caps);
+});
+
 // ---------------------------------------------------------------- 主题
 
 const THEMES = ['starlight', 'starlight-blue', 'night', 'light'];
@@ -1104,6 +1194,7 @@ document.addEventListener('keydown', (e) => {
   paintBrandMark(settings.icon || 'trails');
   renderIconPicker(settings.icon || 'trails');
   $('auto-approve').checked = !settings.autoApprove;
+  paintCaps(settings.caps);
   if (info?.version) {
     $('version-tag').textContent = `v${info.version}`;
     document.title = `Astronomos ${info.version}`;

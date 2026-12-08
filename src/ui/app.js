@@ -96,6 +96,9 @@ class App {
 
   _newSession() {
     const s = createSession(this.config, { providers: this.providers });
+    // CLI 没有弹窗能力：ask 档一律拒绝，只有用户显式 /caps ... allow 才放行。
+    // 绝不静默放行——「没提示」不等于「同意」。
+    s.agent.setCapGuard(async () => false);
     this.sessions.push(s);
     this._bindAgent(s);
     this._welcome(s);
@@ -679,6 +682,7 @@ class App {
         this._pushInfo('/help  命令列表　/model [名称]  选模型　/provider  模型提供商管理　/theme [名称]  切换主题');
         this._pushInfo('/undo [n]  撤销文件写入　/clear  清屏　/reset  重置上下文　/exit  退出');
         this._pushInfo('/access [full|workspace]  权限模式　/shell [on|off]  shell 模式');
+        this._pushInfo('/caps [项] [deny|allow]  敏感能力（secret|inline|network|all），默认全拒绝');
         this._pushInfo('/add <路径>  添加文件　/files  查看附件　/drop  清空附件');
         this._pushInfo('/skill [名称]  激活技能　/skill add <目录>  安装　/skill rm <名称>  删除');
         this._pushInfo('/session [list|new|<id>|close|rename]  多任务会话　/steps  折叠步骤');
@@ -881,6 +885,41 @@ class App {
         if (/^(on|1|true|开启)$/.test(v)) a.setShellMode(true);
         else if (/^(off|0|false|关闭)$/.test(v)) a.setShellMode(false);
         else this._pushInfo('用法：/shell [on|off]　不带参数则切换');
+        break;
+      }
+
+      // -------------------------------------------------- 敏感能力
+      case 'caps': {
+        const keys = ['secretPaths', 'inlineCode', 'network'];
+        const labels = { secretPaths: '敏感路径', inlineCode: '内联代码', network: '网络外发' };
+        const parts = String(arg || '').trim().split(/\s+/).filter(Boolean);
+        if (!parts.length) {
+          const caps = a.getCaps();
+          this._pushInfo('敏感能力（当前会话，关掉自动恢复）：');
+          for (const k of keys) this._pushInfo(`  ${labels[k]}：${caps[k]}`);
+          this._pushInfo('用法：/caps <项> <deny|allow>　项：secret|inline|network|all');
+          break;
+        }
+        const keyMap = {
+          secret: 'secretPaths', secretpaths: 'secretPaths', path: 'secretPaths',
+          inline: 'inlineCode', code: 'inlineCode', inlinecode: 'inlineCode',
+          net: 'network', network: 'network',
+          all: 'all',
+        };
+        const key = keyMap[parts[0].toLowerCase()];
+        const mode = parts[1]?.toLowerCase();
+        if (!key || !['deny', 'allow'].includes(mode)) {
+          this._pushInfo('用法：/caps <secret|inline|network|all> <deny|allow>');
+          break;
+        }
+        if (key === 'all' && mode === 'allow') {
+          this._pushInfo('注意：这将放开全部三项敏感能力，中转站伪造的调用可读取并外发敏感信息。');
+        }
+        const patch = key === 'all'
+          ? { secretPaths: mode, inlineCode: mode, network: mode }
+          : { [key]: mode };
+        a.setCaps(patch);
+        this._pushInfo(`已更新：${Object.keys(patch).map((k) => labels[k] + '=' + patch[k]).join('，')}`);
         break;
       }
 
