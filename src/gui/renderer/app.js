@@ -37,7 +37,8 @@ let sessions = [];
 let activeId = null;
 let modelInfo = null;
 let showSteps = true;
-let sending = false;
+// 正在发送的会话 id。按会话区分，多个会话可以各自跑各自的轮次。
+const sendingSessions = new Set();
 let searchTerm = '';
 
 // 每个会话一条独立消息缓冲。后台会话的事件也写进来，
@@ -170,6 +171,9 @@ function renderSubagentPanel() {
 }
 
 function upsertSubagent(sessionId, summary) {
+  // 会话已经关掉了还收到迟到的子代理事件：忽略。
+  // 否则 subagents 里会重新长出一条孤儿记录，谁也再看不到它。
+  if (!sessions.some((x) => x.id === sessionId)) return;
   const list = subagentsOf(sessionId);
   const i = list.findIndex((x) => x.id === summary.id);
   if (i >= 0) list[i] = { ...list[i], ...summary };
@@ -181,6 +185,8 @@ function upsertSubagent(sessionId, summary) {
 }
 
 function removeSubagent(sessionId, id) {
+  // 会话都没了，不用再维护它的列表；subagentsOf 会顺手建一个空数组
+  if (!sessions.some((x) => x.id === sessionId)) return;
   const list = subagentsOf(sessionId);
   const i = list.findIndex((x) => x.id === id);
   if (i < 0) return;
@@ -465,8 +471,9 @@ function updateTopbar() {
   const s = sessions.find((x) => x.id === activeId);
   $('session-title').textContent = s?.title || '新会话';
   $('status-dot').classList.toggle('busy', !!s?.busy);
-  $('send-btn').disabled = !!s?.busy || sending;
-  $('send-label').textContent = s?.busy || sending ? '运行中' : '发送';
+  const isSending = sendingSessions.has(activeId);
+  $('send-btn').disabled = !!s?.busy || isSending;
+  $('send-label').textContent = s?.busy || isSending ? '运行中' : '发送';
   paintMode(s);
 }
 
@@ -699,7 +706,7 @@ astro.onEvent(({ type, sessionId, payload }) => {
     case 'done': {
       const s = sessions.find((x) => x.id === sid);
       if (s) s.busy = false;
-      sending = false;
+      sendingSessions.delete(sid);
       if (isActive) { updateTopbar(); refreshUndo(); }
       renderSessions();
       break;
@@ -779,15 +786,20 @@ $('messages').addEventListener('click', async (e) => {
 async function send() {
   const input = $('input');
   const text = input.value.trim();
-  if (!text || sending) return;
-  // 本地立即上锁，不等异步的 busy 事件，避免连点产生多余气泡
-  sending = true;
+  // 锁按会话算，不能用一个全局标志：A 在跑时切到 B，B 就发不出去了，
+  // 而且不会有任何提示。sid 也固定下来，中途切会话时结果不能画到别人身上。
+  const sid = activeId;
+  if (!text || sendingSessions.has(sid)) return;
+  sendingSessions.add(sid);
   updateTopbar();
   input.value = '';
-  pushItem(activeId, { kind: 'user', text });
-  const r = await astro.send(activeId, text);
-  sending = false;
-  if (!r.ok) pushItem(activeId, { kind: 'error', text: `发送失败：${r.error}` });
+  pushItem(sid, { kind: 'user', text });
+  try {
+    const r = await astro.send(sid, text);
+    if (!r.ok) pushItem(sid, { kind: 'error', text: `发送失败：${r.error}` });
+  } finally {
+    sendingSessions.delete(sid);
+  }
   await loadSessions();
   updateTopbar();
 }

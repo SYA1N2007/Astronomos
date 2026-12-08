@@ -63,7 +63,12 @@ function createSession(config, { first = false, providers = null } = {}) {
     try { fs.mkdirSync(memoryDir, { recursive: true }); } catch { /* ignore */ }
   }
 
-  const agent = new Agent({ config: { ...config, memoryDir }, providers });
+  // sessionId 必须显式给：不给的话每个 Agent 都回退到 'default'，
+  // CLI 里所有会话共用同一个快照目录，A 的 /undo 会回退 B 刚写的文件。
+  const agent = new Agent({
+    config: { ...config, memoryDir, sessionId: String(id) },
+    providers,
+  });
   return new Session({ id, agent, baseDir });
 }
 

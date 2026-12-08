@@ -330,6 +330,9 @@ function registerIpc() {
     if (!rec) return { ok: false, error: '会话不存在' };
     if (sessions.size <= 1) return { ok: false, error: '至少保留一个会话' };
     if (rec.busy) rec.agent.abort();
+    // 先解绑再关闭：closeAll 是异步的，期间子代理仍会 emit done，
+    // 那些迟到事件会被转发到渲染进程，在已删除的会话下面重建孤儿记录。
+    rec.manager?.removeAllListeners();
     rec.manager?.abortAll();
     rec.manager?.closeAll().catch(() => {});
     rec.agent.closeMCP?.().catch(() => {});
@@ -376,10 +379,11 @@ function registerIpc() {
 
   ipcMain.handle('subagent:list', (_e, id) => sessions.get(id)?.manager?.list() || []);
   ipcMain.handle('subagent:abort', (_e, { id, subId }) => {
-    const entry = sessions.get(id)?.manager?.get(subId);
-    if (!entry) return { ok: false, error: '子代理不存在' };
-    entry.agent?.abort();
-    return { ok: true };
+    const manager = sessions.get(id)?.manager;
+    if (!manager?.get(subId)) return { ok: false, error: '子代理不存在' };
+    return manager.abort(subId)
+      ? { ok: true }
+      : { ok: false, error: '子代理已经结束' };
   });
 
   ipcMain.handle('model:info', (_e, id) => sessions.get(id)?.agent.getModelInfo() || null);

@@ -185,13 +185,22 @@ class ToolRegistry {
       }
     }
 
-    // afterHash 要在写盘前算：撤销时用哈希校验文件有没有被外部改动。
-    // recordWithStatus 的 skipped 必须透传，否则大文件/二进制写入会静默变成不可撤销。
-    const snap = this.snapshots
-      ? this.snapshots.recordWithStatus({ absPath, before, after, existed, tool })
-      : { id: null, skipped: 'no_snapshots' };
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
     fs.writeFileSync(absPath, after, 'utf-8');
+
+    // 快照必须等写盘成功之后再记。反过来的话，写盘失败（文件被占用、磁盘满）
+    // 会留下一条 afterHash 指向「从未落盘的内容」的幽灵快照，
+    // 此后每次撤销都会 CAS 不匹配而被永久阻断。
+    let snap = { id: null, skipped: 'no_snapshots' };
+    if (this.snapshots) {
+      try {
+        // afterHash 用的是刚写进去的内容：撤销时拿它校验文件有没有被外部改动。
+        snap = this.snapshots.recordWithStatus({ absPath, before, after, existed, tool });
+      } catch {
+        // 快照记不下来不能让写入失败——文件已经落盘了，只是这次退不回去
+        snap = { id: null, skipped: 'snapshot_failed' };
+      }
+    }
     return {
       ok: true,
       snapshotId: snap.id,

@@ -508,9 +508,21 @@ class Agent extends EventEmitter {
       });
     }
 
-    this.history = history;
-    this.toolSeq = history.filter((m) => m.role === 'tool').length;
-    return { restored: history.length, dropped };
+    // 反向校验：assistant 声明的每个 toolCall 都要有对应的 tool 结果。
+    // 进程崩溃或旧版本可能在磁盘上留下「有调用、无结果」的半截消息，
+    // 直接发给原生 API 会 400，所以恢复时就丢掉。
+    const answered = new Set(
+      history.filter((m) => m.role === 'tool' && m.toolCallId).map((m) => m.toolCallId),
+    );
+    const clean = history.filter((m) => {
+      if (m.role !== 'assistant' || !Array.isArray(m.toolCalls) || !m.toolCalls.length) return true;
+      return m.toolCalls.every((tc) => !tc?.id || answered.has(tc.id));
+    });
+    dropped += history.length - clean.length;
+
+    this.history = clean;
+    this.toolSeq = clean.filter((m) => m.role === 'tool').length;
+    return { restored: clean.length, dropped };
   }
 
   /**
@@ -897,8 +909,10 @@ class Agent extends EventEmitter {
         this.emit('assistant:start');
 
         let fullText = '';
+        // fullText 在 onText 里已经更新成包含本 chunk 的累计值，
+        // 这里再拼一次 piece 会让气泡尾部多出一段重复文本（流式时会跳动）。
         const router = new StreamRouter((piece) => {
-          this.emit('assistant:delta', { delta: piece, text: fullText + piece });
+          this.emit('assistant:delta', { delta: piece, text: fullText });
         });
 
         let nativeCalls = [];
@@ -1029,6 +1043,14 @@ class Agent extends EventEmitter {
       const last = this.history[this.history.length - 1];
       if (reason !== 'completed' && reason !== 'max_iterations'
         && last?.role === 'user' && last.content === composed) {
+        this.history.pop();
+      }
+
+      // 兜底：最后一条是带 toolCalls 的 assistant 却没有对应的 tool 结果，
+      // 说明刚好在「已 push 调用、还没执行」之间被中止。这种半截消息落盘后，
+      // 下一次原生请求会因为没有 tool 响应而被 API 拒绝。
+      const tail = this.history[this.history.length - 1];
+      if (tail?.role === 'assistant' && Array.isArray(tail.toolCalls) && tail.toolCalls.length) {
         this.history.pop();
       }
 

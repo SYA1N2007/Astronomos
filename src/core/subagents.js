@@ -224,6 +224,19 @@ class SubAgentManager extends EventEmitter {
     };
   }
 
+  /**
+   * 取消单个子代理。返回是否真的发出了取消。
+   * 和 abortAll 一样要留 abortRequested：factory 还没返回时 e.agent 是空的，
+   * 只调 e.agent?.abort() 会静默丢掉这次取消，子代理照样跑完。
+   */
+  abort(id) {
+    const e = this.entries.find((x) => x.id === id);
+    if (!e || e.status !== 'running') return false;
+    e.abortRequested = true;
+    e.agent?.abort();
+    return true;
+  }
+
   abortAll() {
     for (const e of this.entries) {
       if (e.status !== 'running') continue;
