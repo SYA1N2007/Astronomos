@@ -1,6 +1,6 @@
 {
   "name": "personal-agent",
-  "version": "1.5.7",
+  "version": "1.5.8",
   "description": "Open-source autonomous AI agent — CLI and desktop GUI",
   "main": "src/gui/main.js",
   "bin": {
@@ -61,7 +61,20 @@
       "src/tools/**/*",
       "build/icon.ico",
       "build/icons/*.png",
-      "package.json"
+      "package.json",
+      "!**/.env",
+      "!**/.env.*",
+      "!**/data/**",
+      "!**/*.db",
+      "!**/*.sqlite",
+      "!**/*.sqlite3",
+      "!**/credentials*",
+      "!**/auth_codes*",
+      "!**/*.pem",
+      "!**/*.key",
+      "!**/*.p12",
+      "!**/*.pfx",
+      "!**/*.log"
     ],
     "win": {
       "icon": "build/icon.ico",

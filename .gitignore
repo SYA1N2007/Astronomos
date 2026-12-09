@@ -1,11 +1,31 @@
 node_modules/
 data/
-*.log
-.env
-.DS_Store
 dist/
 .sea-test/
+.DS_Store
+*.log
+
+# 环境变量与本地凭据：任何层级都不要进仓库
+.env
+.env.*
+**/.env
+**/.env.*
+!**/.env.example
+
+# 本地 MCP 配置会带 token；仓库里只保留 example
+.astronomos/mcp.json
+.astronomos/credentials.json
+.astronomos/settings.json
 .astronomos/snapshots/
+
+# 本地数据库 / 密钥材料，不是项目资源
+*.db
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.p12
+*.pfx
 
 # 从 electron.exe 里抠出来做视觉对比用的参考图，不是项目资源
 .electron-ref.png

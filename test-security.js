@@ -207,6 +207,24 @@ async function main() {
     assert.strictEqual(r.truncated, true);
   });
 
+  console.log('发布配置');
+  test('.gitignore 忽略本地凭据与数据库', () => {
+    const gi = fs.readFileSync(path.join(__dirname, '.gitignore'), 'utf8');
+    for (const rule of ['.astronomos/mcp.json', '.astronomos/credentials.json', '**/.env',
+      '**/.env.*', '*.db', '*.sqlite', '*.pem']) {
+      assert.ok(gi.includes(rule), `缺少忽略规则：${rule}`);
+    }
+  });
+  test('打包白名单排除敏感文件', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+    const files = pkg.build.files;
+    for (const rule of ['!**/.env', '!**/.env.*', '!**/data/**', '!**/*.db',
+      '!**/credentials*', '!**/*.pem', '!**/*.key']) {
+      assert.ok(files.includes(rule), `缺少打包排除规则：${rule}`);
+    }
+    assert.ok(files.some((f) => f.startsWith('src/') && !f.startsWith('!')), '源码仍需在白名单里');
+  });
+
   // ---- 顺序执行，保证输出可读 ----
   let pass = 0;
   let failed = 0;
