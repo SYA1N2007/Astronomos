@@ -299,6 +299,37 @@ function buildItemEl(item) {
     return el;
   }
 
+  // 模型 API 真正返回的思考链（DeepSeek reasoning_content / Anthropic thinking /
+  // Gemini thought）。没有该字段的模型不会走到这里，界面上也不会出现空块。
+  if (item.kind === 'reasoning') {
+    const el = document.createElement('div');
+    el.className = `reasoning-block${item.streaming ? ' streaming' : ''}`;
+    const collapsed = !!item.collapsed;
+    const head = document.createElement('button');
+    head.className = 'reasoning-head';
+    head.setAttribute('aria-expanded', String(!collapsed));
+    head.innerHTML = `<span class="caret">${ICON.caret}</span>`
+      + '<span class="reasoning-title">深度思考</span>'
+      + '<span class="reasoning-meta"></span>';
+    const meta = head.querySelector('.reasoning-meta');
+    meta.textContent = item.streaming
+      ? '思考中…'
+      : (item.duration ? `${(item.duration / 1000).toFixed(1)}s` : '');
+    const body = document.createElement('div');
+    body.className = 'reasoning-body';
+    body.hidden = collapsed;
+    body.textContent = item.text || '';
+    head.addEventListener('click', () => {
+      item.collapsed = !item.collapsed;
+      body.hidden = item.collapsed;
+      head.setAttribute('aria-expanded', String(!item.collapsed));
+      head.querySelector('.caret').style.transform = item.collapsed ? 'rotate(-90deg)' : '';
+    });
+    if (collapsed) head.querySelector('.caret').style.transform = 'rotate(-90deg)';
+    el.append(head, body);
+    return el;
+  }
+
   if (item.kind === 'info' || item.kind === 'error') {
     const el = document.createElement('div');
     el.className = item.kind === 'error' ? 'error-msg' : 'info-msg';
@@ -321,9 +352,59 @@ function buildItemEl(item) {
     for (const s of item.steps) {
       const row = document.createElement('div');
       row.className = `step ${s.status}`;
-      row.innerHTML = `<span class="icon">${s.status === 'running' ? ICON.running
-        : s.status === 'err' ? ICON.cross : ICON.check}</span><span></span>`;
-      row.lastElementChild.textContent = s.text;
+      const icon = s.status === 'running' ? ICON.running
+        : s.status === 'err' ? ICON.cross : ICON.check;
+      const hasDetail = !!(s.detail || s.output || (s.diff && s.diff.length));
+      const head = document.createElement('button');
+      head.type = 'button';
+      head.className = 'step-row';
+      head.innerHTML = `<span class="icon">${icon}</span>`
+        + '<span class="step-title"></span><span class="step-target"></span>'
+        + '<span class="step-stats"></span><span class="step-time"></span>'
+        + (hasDetail ? `<span class="step-caret">${ICON.caret}</span>` : '');
+      head.querySelector('.step-title').textContent = s.title || s.text || s.name || '工具';
+      head.querySelector('.step-target').textContent = s.target || '';
+      head.querySelector('.step-stats').textContent = [
+        s.stats || '',
+        s.conflict ? `⚠ ${s.conflict}` : '',
+      ].filter(Boolean).join(' · ');
+      head.querySelector('.step-time').textContent = s.status === 'running'
+        ? '运行中' : (s.duration != null ? `${s.duration}ms` : '');
+      row.appendChild(head);
+
+      if (hasDetail) {
+        const detail = document.createElement('div');
+        detail.className = 'step-detail';
+        detail.hidden = true;
+        if (s.detail) {
+          const pre = document.createElement('pre');
+          pre.className = 'step-cmd';
+          pre.textContent = '$ ' + s.detail;
+          detail.appendChild(pre);
+        }
+        if (s.diff && s.diff.length) {
+          const box = document.createElement('div');
+          box.className = 'step-diff';
+          for (const line of s.diff) {
+            const ln = document.createElement('div');
+            ln.className = line.type === 'add' ? 'add' : 'del';
+            ln.textContent = (line.type === 'add' ? '+ ' : '- ') + line.text;
+            box.appendChild(ln);
+          }
+          detail.appendChild(box);
+        }
+        if (s.output) {
+          const pre = document.createElement('pre');
+          pre.className = 'step-out';
+          pre.textContent = s.output;
+          detail.appendChild(pre);
+        }
+        head.addEventListener('click', () => {
+          detail.hidden = !detail.hidden;
+          head.classList.toggle('open', !detail.hidden);
+        });
+        row.appendChild(detail);
+      }
       body.appendChild(row);
     }
     if (collapsed) el.querySelector('.caret').style.transform = 'rotate(-90deg)';
@@ -455,6 +536,70 @@ function compactArgs(args) {
   if (!args || typeof args !== 'object') return String(args || '').slice(0, 50);
   const v = args.path || args.pattern || args.dir || args.command || JSON.stringify(args);
   return String(v).slice(0, 60);
+}
+
+function quoteArg(v) {
+  const s = String(v);
+  return /[\s|&;<>"']/.test(s) ? JSON.stringify(s) : s;
+}
+
+function commandText(args) {
+  if (!args || typeof args !== 'object') return String(args || '');
+  const cmd = String(args.command || '');
+  const rest = Array.isArray(args.args) ? args.args : [];
+  return [cmd, ...rest.map(quoteArg)].join(' ').trim();
+}
+
+function clipText(text, max = 8000) {
+  const s = String(text || '');
+  return s.length > max ? `${s.slice(0, max)}\n…（已截断，共 ${s.length} 字符）` : s;
+}
+
+/** 把工具调用翻译成「标题 + 目标 + 可展开的命令/diff」 */
+function describeToolCall(name, args) {
+  const a = args && typeof args === 'object' ? args : {};
+  if (name === 'exec_command') {
+    const cmd = commandText(a);
+    return { title: '运行命令', target: cmd, detail: cmd };
+  }
+  if (name === 'edit_file') {
+    const path = a.path || a.filePath || '';
+    const edits = Array.isArray(a.edits)
+      ? a.edits
+      : (a.search !== undefined ? [{ search: a.search, replace: a.replace }] : []);
+    const diff = [];
+    for (const e of edits) {
+      for (const line of String(e.search ?? '').split(/\r?\n/)) {
+        if (line !== '') diff.push({ type: 'del', text: line.slice(0, 300) });
+      }
+      for (const line of String(e.replace ?? '').split(/\r?\n/)) {
+        if (line !== '') diff.push({ type: 'add', text: line.slice(0, 300) });
+      }
+    }
+    return { title: '编辑文件', target: path, diff: diff.slice(0, 200) };
+  }
+  if (name === 'write_file') {
+    const path = a.path || a.filePath || '';
+    const lines = String(a.content ?? '').split(/\r?\n/);
+    const diff = lines.slice(0, 60).map((line) => ({ type: 'add', text: line.slice(0, 300) }));
+    if (lines.length > 60) diff.push({ type: 'add', text: `… 还有 ${lines.length - 60} 行` });
+    return { title: '写入文件', target: path, diff, stats: `+${lines.length}` };
+  }
+  if (name === 'read_file') {
+    return { title: '读取文件', target: a.path || a.filePath || '' };
+  }
+  return { title: name, target: compactArgs(a) };
+}
+
+function describeToolResult(step, result) {
+  if (!result || typeof result !== 'object') return;
+  if (step.name === 'exec_command') {
+    const out = [result.output, result.stderr].filter(Boolean).join('\n');
+    step.output = clipText(out || result.error || '');
+  } else if (result.added != null || result.removed != null) {
+    step.stats = `+${result.added || 0} -${result.removed || 0}`;
+  }
+  if (result.error && !step.output) step.output = clipText(result.error);
 }
 
 // ---------------------------------------------------------------- 顶部状态
@@ -630,15 +775,21 @@ astro.onEvent(({ type, sessionId, payload }) => {
       removeSubagent(sid, payload.id);
       break;
     case 'assistant:start':
-      pushItem(sid, { kind: 'assistant', text: '' });
+      // 不预插空气泡：思考链可能先到，空 assistant 会挡在它上面。
+      // 正文第一条 delta 到达时再创建。
       break;
     case 'assistant:delta': {
       // text 是累积全文，直接赋值；用 delta 累加会三角叠加
       const items = buf(sid);
-      const last = items[items.length - 1];
-      if (last?.kind === 'assistant') {
-        last.text = payload.text || '';
-        if (isActive) schedulePatch();
+      const idx = items.map((x) => x.kind).lastIndexOf('assistant');
+      if (idx >= 0) {
+        items[idx].text = payload.text || '';
+        if (isActive) {
+          if (idx === items.length - 1) schedulePatch();
+          else rebuild();
+        }
+      } else {
+        pushItem(sid, { kind: 'assistant', text: payload.text || '' });
       }
       break;
     }
@@ -653,18 +804,64 @@ astro.onEvent(({ type, sessionId, payload }) => {
     }
     case 'assistant:end': {
       const items = buf(sid);
-      const last = items[items.length - 1];
-      if (last?.kind === 'assistant') {
-        last.text = payload.text || last.text;
-        const dropped = !last.text;
-        if (dropped) items.pop();          // 纯工具轮次，删掉空气泡
-        if (isActive) { if (dropped) rebuild(); else schedulePatch(); }
+      const idx = items.map((x) => x.kind).lastIndexOf('assistant');
+      const item = idx >= 0 ? items[idx] : null;
+      if (item) {
+        item.text = payload.text || item.text;
+        if (!item.text) {
+          items.splice(idx, 1);            // 纯工具轮次，删掉空气泡
+          if (isActive) rebuild();
+        } else if (isActive) {
+          schedulePatch();
+        }
+      } else if (payload.text) {
+        pushItem(sid, { kind: 'assistant', text: payload.text });
       }
       break;
     }
     case 'thinking':
-      if (showSteps) pushItem(sid, { kind: 'thinking', text: `已思考 · ${payload.text || ''}` });
+      // 这是模型调用工具前的正文，不是思考链。别标成「已思考」误导用户。
+      if (showSteps) pushItem(sid, { kind: 'thinking', text: `模型说明 · ${payload.text || ''}` });
       break;
+    case 'reasoning:delta': {
+      if (!showSteps) break;
+      const items = buf(sid);
+      let item = [...items].reverse().find((x) => x.kind === 'reasoning' && x.streaming);
+      if (!item) {
+        item = {
+          kind: 'reasoning', text: payload.text || '', streaming: true,
+          collapsed: false, startedAt: Date.now(),
+        };
+        pushItem(sid, item);
+      } else {
+        item.text = payload.text || (item.text + (payload.delta || ''));
+        if (isActive) {
+          if (items[items.length - 1] === item) schedulePatch();
+          else rebuild();
+        }
+      }
+      break;
+    }
+    case 'reasoning:end': {
+      const items = buf(sid);
+      const item = [...items].reverse().find((x) => x.kind === 'reasoning' && x.streaming);
+      if (item) {
+        item.streaming = false;
+        if (payload.text) item.text = payload.text;
+        item.duration = Date.now() - (item.startedAt || Date.now());
+        if (isActive) rebuild();
+      }
+      break;
+    }
+    case 'reasoning:rewrite': {
+      const items = buf(sid);
+      const idx = items.map((x) => x.kind).lastIndexOf('reasoning');
+      if (idx >= 0 && items[idx].streaming) {
+        items.splice(idx, 1);
+        if (isActive) rebuild();
+      }
+      break;
+    }
     case 'tools:batch':
       if (showSteps) pushItem(sid, {
         kind: 'group', count: payload.count, steps: [], indexById: {},
@@ -674,15 +871,17 @@ astro.onEvent(({ type, sessionId, payload }) => {
       const groups = buf(sid).filter((x) => x.kind === 'group');
       const g = groups[groups.length - 1];
       const args = payload.args || {};
-      const label = payload.name === 'exec_command'
-        ? `终端命令 · ${args.command || ''}`
-        : `${payload.name} · ${compactArgs(args)}`;
       if (g) {
         // 工具是 Promise.all 并行跑的，tool:end 按完成先后到。
         // 记下 id → 步骤下标，否则结束标记会打到别的步骤上。
         g.indexById = g.indexById || {};
         g.indexById[payload.id] = g.steps.length;
-        g.steps.push({ text: label, status: 'running' });
+        g.steps.push({
+          name: payload.name,
+          status: 'running',
+          duration: null,
+          ...describeToolCall(payload.name, args),
+        });
         if (isActive) schedulePatch();
       }
       break;
@@ -695,10 +894,11 @@ astro.onEvent(({ type, sessionId, payload }) => {
         const step = g.steps[idx];
         if (step) {
           step.status = payload.ok ? 'ok' : 'err';
-          step.text += `　${payload.duration ?? 0}ms`;
-        const c = payload.result?.conflict;
-        if (c) step.text += `　⚠ 会话 #${c.sessionId} ${c.minutesAgo} 分钟前也改过`;
-        if (isActive) schedulePatch();
+          step.duration = payload.duration ?? 0;
+          describeToolResult(step, payload.result);
+          const c = payload.result?.conflict;
+          if (c) step.conflict = `会话 #${c.sessionId} ${c.minutesAgo} 分钟前也改过`;
+          if (isActive) schedulePatch();
         }
       }
       refreshUndo();

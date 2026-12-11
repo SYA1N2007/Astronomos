@@ -140,9 +140,28 @@ function renderBlock(block, t, width, frame) {
       break;
     }
 
-    // 模型的思考正文（有工具调用时的中间输出）
+    // 模型 API 返回的思考链（DeepSeek reasoning_content 等）。没有就不显示。
+    case 'reasoning': {
+      const pad = INDENT + '  ';
+      const label = block.streaming ? '深度思考 …' : '深度思考';
+      out.push(pad + A.fg(t.muted) + '◇ ' + label + A.reset);
+      const lines = String(block.text || '').split(/\r?\n/);
+      const shown = lines.slice(0, 16);
+      for (const line of shown) {
+        if (!line.trim()) continue;
+        for (const w of A.wrapText('  ' + line, inner - 2)) {
+          out.push(pad + A.fg(t.muted) + A.dim + w + A.reset);
+        }
+      }
+      if (lines.length > shown.length) {
+        out.push(pad + A.fg(t.faint) + A.dim + `  … 还有 ${lines.length - shown.length} 行` + A.reset);
+      }
+      break;
+    }
+
+    // 模型调用工具前的正文，不是思考链
     case 'thinking': {
-      const first = '✓ 已思考 · ' + String(block.text || '').replace(/\s+/g, ' ');
+      const first = '✓ 模型说明 · ' + String(block.text || '').replace(/\s+/g, ' ');
       const pad = INDENT + '  ';
       for (const w of A.wrapText(first, inner - 2)) {
         out.push(pad + A.fg(t.muted) + A.dim + w + A.reset);
@@ -163,9 +182,13 @@ function renderBlock(block, t, width, frame) {
       for (const w of A.wrapText(first, inner - 2)) {
         out.push(pad + A.fg(color) + (w.startsWith(icon) ? w : '  ' + w) + A.reset);
       }
-      if (block.preview && !isRun) {
-        for (const w of A.wrapText('    ' + block.preview, inner - 2)) {
-          out.push(pad + A.fg(t.faint) + A.dim + w + A.reset);
+      if (!isRun) {
+        const raw = String(block.output || block.preview || '');
+        const lines = raw.split(/\r?\n/).filter((x) => x.trim()).slice(0, 6);
+        for (const line of lines) {
+          for (const w of A.wrapText('    ' + line, inner - 2)) {
+            out.push(pad + A.fg(t.faint) + A.dim + w + A.reset);
+          }
         }
       }
       break;

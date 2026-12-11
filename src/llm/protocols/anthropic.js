@@ -100,20 +100,25 @@ function toolCallsFromContent(content) {
   return out;
 }
 
-function parseJson(data, emit) {
+function parseJson(data, emit, emitReasoning) {
   const blocks = Array.isArray(data.content) ? data.content : [];
   const content = blocks.filter((b) => b.type === 'text').map((b) => b.text || '').join('');
+  // 开启 extended thinking 时，思考内容在 type=thinking 的 block 里
+  const reasoning = blocks.filter((b) => b.type === 'thinking').map((b) => b.thinking || '').join('');
   if (content && emit) emit(content);
+  if (reasoning && emitReasoning) emitReasoning(reasoning);
   return {
     content,
+    reasoning,
     toolCalls: toolCallsFromContent(blocks),
     usage: data.usage || null,
     finishReason: data.stop_reason || null,
   };
 }
 
-function createParser(emit) {
+function createParser(emit, emitReasoning) {
   let content = '';
+  let reasoning = '';
   let usage = null;
   let finishReason = null;
   const toolAcc = [];
@@ -126,6 +131,10 @@ function createParser(emit) {
       }
       if (type === 'content_block_start') {
         const block = json.content_block || {};
+        if (block.type === 'thinking' && block.thinking) {
+          reasoning += block.thinking;
+          if (emitReasoning) emitReasoning(block.thinking);
+        }
         if (block.type === 'tool_use') {
           // Anthropic 在 start 事件里通常给空 input {}，真正的参数随后由
           // input_json_delta 分片送达。把空对象序列化成 "{}" 会和后续分片
@@ -142,6 +151,10 @@ function createParser(emit) {
       }
       if (type === 'content_block_delta') {
         const delta = json.delta || {};
+        if (delta.type === 'thinking_delta' && delta.thinking) {
+          reasoning += delta.thinking;
+          if (emitReasoning) emitReasoning(delta.thinking);
+        }
         if (delta.type === 'text_delta' && delta.text) {
           content += delta.text;
           if (emit) emit(delta.text);
@@ -163,7 +176,7 @@ function createParser(emit) {
         try { args = JSON.parse(t.arguments || '{}'); } catch { args = { __raw: t.arguments }; }
         return { id: t.id, name: t.name, arguments: args };
       });
-      return { content, toolCalls: calls, usage, finishReason };
+      return { content, reasoning, toolCalls: calls, usage, finishReason };
     },
   };
 }

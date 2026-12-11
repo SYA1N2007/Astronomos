@@ -95,13 +95,20 @@ function buildRequest({
   return { url: joinUrl(url, model, apiKey), headers: h, body };
 }
 
-function parseParts(parts, emit) {
+function parseParts(parts, emit, emitReasoning) {
   let content = '';
+  let reasoning = '';
   const calls = [];
   for (const part of Array.isArray(parts) ? parts : []) {
     if (part.text) {
-      content += part.text;
-      if (emit) emit(part.text);
+      // Gemini 2.5 thinking 的片段带 thought:true，不能混进正文
+      if (part.thought) {
+        reasoning += part.text;
+        if (emitReasoning) emitReasoning(part.text);
+      } else {
+        content += part.text;
+        if (emit) emit(part.text);
+      }
     }
     if (part.functionCall) {
       let args = {};
@@ -117,22 +124,24 @@ function parseParts(parts, emit) {
       });
     }
   }
-  return { content, calls };
+  return { content, reasoning, calls };
 }
 
-function parseJson(data, emit) {
+function parseJson(data, emit, emitReasoning) {
   const candidate = data.candidates?.[0] || {};
-  const parsed = parseParts(candidate.content?.parts, emit);
+  const parsed = parseParts(candidate.content?.parts, emit, emitReasoning);
   return {
     content: parsed.content,
+    reasoning: parsed.reasoning,
     toolCalls: parsed.calls,
     usage: data.usageMetadata || null,
     finishReason: candidate.finishReason || null,
   };
 }
 
-function createParser(emit) {
+function createParser(emit, emitReasoning) {
   let content = '';
+  let reasoning = '';
   let usage = null;
   let finishReason = null;
   const calls = [];
@@ -148,8 +157,13 @@ function createParser(emit) {
       const parts = candidate.content?.parts || [];
       for (const part of parts) {
         if (part.text) {
-          content += part.text;
-          if (emit) emit(part.text);
+          if (part.thought) {
+            reasoning += part.text;
+            if (emitReasoning) emitReasoning(part.text);
+          } else {
+            content += part.text;
+            if (emit) emit(part.text);
+          }
         }
         if (part.functionCall) {
           let args = {};
@@ -167,7 +181,7 @@ function createParser(emit) {
       }
     },
     finish() {
-      return { content, toolCalls: calls, usage, finishReason };
+      return { content, reasoning, toolCalls: calls, usage, finishReason };
     },
   };
 }

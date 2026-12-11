@@ -59,7 +59,7 @@ npm run gui
 ```
 
 - Left sidebar: new / switch / close sessions, each running independently, with a title filter (`Ctrl+K`)
-- Message area: markdown with syntax-highlighted code blocks (copy button per block), plus collapsible step groups (`执行工具 N 次`, `已思考`, `终端命令`)
+- Message area: markdown with syntax-highlighted code blocks (copy button per block), plus a collapsible `深度思考` block when the provider returns a reasoning trace, and step groups (`执行工具 N 次`, `模型说明`, `运行命令`, `编辑文件`)
 - Streaming stays incremental — only the last message is repainted, and the view only auto-scrolls when you're already at the bottom. Scroll up and a `回到最新` button appears instead of yanking you down
 - Composer: Enter to send, Shift+Enter for a newline, model picker at bottom right
 - Top bar: one-click permission mode and shell mode toggles
@@ -381,15 +381,19 @@ Tool results are still written back to history **in the original call order**, b
 Steps are rendered under a collapsible group header:
 
 ```
+  ◇ 深度思考
+    先确认日志目录，再看 403 出现在哪些请求上。
+
   ▼ 执行工具 3 次
-    ✓ 已思考 · Wait — the newest run dir is odd, let me check the logs.
-    ✓ 终端命令 已运行 · 120ms · cd ~/logs && grep -nE "403" main.log
-    ✓ read_file main.log                                          8ms
+    ✓ 模型说明 · Let me check the logs.
+    ✓ 运行命令 cd ~/logs && grep -nE "403" main.log        120ms
+    ✓ 编辑文件 main.log                                     +3 -1
 ```
 
-- `已思考` — the model's text from a turn that also called tools
-- `终端命令` — the exact shell/command string, with status and duration
-- tool rows — name, arguments, status and duration
+- `深度思考` — the provider's actual reasoning trace: DeepSeek `reasoning_content`, Anthropic `thinking` blocks, Gemini `thought` parts. Providers that do not expose one (most closed APIs) simply show nothing
+- `模型说明` — the model's text from a turn that also called tools (not the reasoning trace)
+- `运行命令` — the exact command; click to expand and see its output
+- `编辑文件` — path plus `-`/`+` diff; click to expand the changed lines
 - `/session` groups can be collapsed (the `▼`/`▶` header) to hide their steps
 
 ## Uncensored Mode

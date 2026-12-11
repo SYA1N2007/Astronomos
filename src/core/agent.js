@@ -928,6 +928,8 @@ class Agent extends EventEmitter {
         this.emit('assistant:start');
 
         let fullText = '';
+        // 思考链单独走一条流，不进 StreamRouter（它不是正文，也不参与工具协议解析）
+        let fullReasoning = '';
         // fullText 在 onText 里已经更新成包含本 chunk 的累计值，
         // 这里再拼一次 piece 会让气泡尾部多出一段重复文本（流式时会跳动）。
         const router = new StreamRouter((piece) => {
@@ -941,12 +943,23 @@ class Agent extends EventEmitter {
             messages: this.buildMessages(''),
             router,
             onText: (d, acc) => { fullText = acc; },
+            onReasoning: (d, acc) => {
+              fullReasoning = acc;
+              this.emit('reasoning:delta', { delta: d, text: acc });
+            },
           });
           nativeCalls = result.toolCalls || [];
           llmUsage = result.usage || null;
           if (result.content && !fullText) fullText = result.content;
+          // 非流式 provider 只在返回值里给整段思考
+          if (result.reasoning && !fullReasoning) {
+            fullReasoning = result.reasoning;
+            this.emit('reasoning:delta', { delta: result.reasoning, text: result.reasoning });
+          }
+          if (fullReasoning) this.emit('reasoning:end', { text: fullReasoning });
           if (result.usage) this.emit('usage', result.usage);
         } catch (err) {
+          if (fullReasoning) this.emit('reasoning:end', { text: fullReasoning });
           // abort 会让 fetch 抛 AbortError。要识别成 'aborted' 而不是 'error'，
           // 否则 UI 显示"出错"而不是"已取消"。
           if (this.abortCtrl?.signal.aborted) {
@@ -1109,7 +1122,7 @@ class Agent extends EventEmitter {
     return filtered.length > 0 ? filtered : allSchemas;
   }
 
-  async _callLLM({ messages, router, onText }) {
+  async _callLLM({ messages, router, onText, onReasoning }) {
     const tools = this._getFilteredToolSchemas();
     const c = this.connection();
 
@@ -1128,12 +1141,17 @@ class Agent extends EventEmitter {
         onText(delta, acc);
         router.push(delta);
       },
+      onReasoning: (delta, acc) => {
+        if (onReasoning) onReasoning(delta, acc);
+      },
       onRetry: (info) => this.emit('retry', info),
       onReset: () => {
         // 重试前丢弃这一轮已经解析/显示的内容
         router.reset();
         if (onText) onText('', '');
+        if (onReasoning) onReasoning('', '');
         this.emit('assistant:rewrite', {});
+        this.emit('reasoning:rewrite', {});
       },
     });
 
@@ -1161,7 +1179,9 @@ class Agent extends EventEmitter {
       // 会把两份输出拼在一起。同时回滚这一轮已 emit 的文本。
       router.reset();
       if (onText) onText('', '');
+      if (onReasoning) onReasoning('', '');
       this.emit('assistant:rewrite', {});
+      this.emit('reasoning:rewrite', {});
 
       return attempt(false);
     }

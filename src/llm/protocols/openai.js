@@ -28,10 +28,18 @@ function buildRequest({
   return { url, headers: h, body };
 }
 
-function parseJson(data, emit) {
+/** 不同网关对思考链的字段名不统一：DeepSeek 用 reasoning_content，部分网关用 reasoning */
+function pickReasoning(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  return obj.reasoning_content || obj.reasoning || '';
+}
+
+function parseJson(data, emit, emitReasoning) {
   const message = data.choices?.[0]?.message || {};
   const content = message.content || '';
+  const reasoning = pickReasoning(message);
   if (content && emit) emit(content);
+  if (reasoning && emitReasoning) emitReasoning(reasoning);
 
   const acc = [];
   if (Array.isArray(message.tool_calls)) {
@@ -41,14 +49,16 @@ function parseJson(data, emit) {
   }
   return {
     content,
+    reasoning,
     toolCalls: acc,
     usage: data.usage || null,
     finishReason: data.choices?.[0]?.finish_reason || null,
   };
 }
 
-function createParser(emit) {
+function createParser(emit, emitReasoning) {
   let content = '';
+  let reasoning = '';
   let usage = null;
   let finishReason = null;
   const toolAcc = [];
@@ -61,6 +71,11 @@ function createParser(emit) {
       if (choice.finish_reason) finishReason = choice.finish_reason;
 
       const delta = choice.delta || {};
+      const r = pickReasoning(delta);
+      if (r) {
+        reasoning += r;
+        if (emitReasoning) emitReasoning(r);
+      }
       if (delta.content) {
         content += delta.content;
         if (emit) emit(delta.content);
@@ -77,7 +92,7 @@ function createParser(emit) {
       }
     },
     finish() {
-      return { content, toolCalls: toolAcc.filter((t) => t && t.name), usage, finishReason };
+      return { content, reasoning, toolCalls: toolAcc.filter((t) => t && t.name), usage, finishReason };
     },
   };
 }

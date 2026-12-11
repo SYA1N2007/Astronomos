@@ -235,6 +235,7 @@ class App {
       s.busy = true;
       s.startedAt = Date.now();
       s.tokenChars = 0;
+      s.currentReasoning = null;
       s.currentAssistant = {
         type: 'assistant',
         text: '',
@@ -299,6 +300,38 @@ class App {
       if (s.id === this.activeId) this._schedule();
     });
 
+    // 模型 API 返回的思考链。没有该字段的模型不会触发，界面上也不会出现空块。
+    a.on('reasoning:delta', ({ text }) => {
+      if (!s.currentReasoning) {
+        s.currentReasoning = { type: 'reasoning', group: s.currentGroup, text: '', streaming: true };
+        // 思考发生在正文之前：插到当前 assistant 块前面，别让空气泡挡在上面
+        const at = s.blocks.indexOf(s.currentAssistant);
+        if (at >= 0) s.blocks.splice(at, 0, s.currentReasoning);
+        else s.blocks.push(s.currentReasoning);
+      }
+      s.currentReasoning.text = text || '';
+      this._stick(s);
+      if (s.id === this.activeId) this._schedule();
+    });
+
+    a.on('reasoning:end', ({ text }) => {
+      if (!s.currentReasoning) return;
+      if (text) s.currentReasoning.text = text;
+      s.currentReasoning.streaming = false;
+      s.currentReasoning = null;
+      this._stick(s);
+      if (s.id === this.activeId) this._schedule();
+    });
+
+    a.on('reasoning:rewrite', () => {
+      if (!s.currentReasoning) return;
+      const idx = s.blocks.indexOf(s.currentReasoning);
+      if (idx >= 0) s.blocks.splice(idx, 1);
+      s.currentReasoning = null;
+      this._stick(s);
+      if (s.id === this.activeId) this._schedule();
+    });
+
     a.on('tool:start', ({ id, name, args }) => {
       const isShell = name === 'exec_command';
       const block = {
@@ -317,12 +350,16 @@ class App {
       if (s.id === this.activeId) this._schedule();
     });
 
-    a.on('tool:end', ({ id, ok, duration, preview, result }) => {
+    a.on('tool:end', ({ id, name, ok, duration, preview, result }) => {
       const block = s.toolBlocks.get(id);
       if (block) {
         block.status = ok ? 'ok' : 'err';
         block.duration = duration;
         block.preview = preview || '';
+        // 终端命令把实际输出带出来，别只给一行摘要
+        if (name === 'exec_command' && result) {
+          block.output = [result.output, result.stderr].filter(Boolean).join('\n');
+        }
       }
       // 并行会话改到同一个文件时提醒一句，避免互相覆盖
       if (result?.conflict) {

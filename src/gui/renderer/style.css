@@ -902,3 +902,66 @@ input::placeholder { color: var(--faint); }
 }
 .cap-row select:focus { outline: 1px solid var(--accent); }
 .caps-chip.on { border-color: var(--accent); }
+
+/* ---------------- 深度思考 ---------------- */
+.reasoning-block {
+  margin: 8px 0 8px 38px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--step-bg); overflow: hidden;
+}
+.reasoning-head {
+  width: 100%; display: flex; align-items: center; gap: 8px;
+  background: transparent; border: 0; padding: 8px 12px; text-align: left;
+  color: var(--muted); font-family: var(--font-mono); font-size: 12px;
+}
+.reasoning-head:hover { background: var(--panel2); color: var(--text); }
+.reasoning-title { color: var(--text); font-weight: 600; }
+.reasoning-meta { margin-left: auto; color: var(--faint); font-size: 11px; }
+.reasoning-block.streaming .reasoning-title::after {
+  content: '…'; color: var(--accent); animation: reasoning-pulse 1.2s ease-in-out infinite;
+}
+@keyframes reasoning-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+.reasoning-body {
+  margin: 0; padding: 2px 14px 12px; color: var(--muted);
+  font-size: 12px; line-height: 1.75; white-space: pre-wrap;
+  word-break: break-word; max-height: 360px; overflow: auto;
+}
+.reasoning-head .caret { display: flex; color: var(--faint); }
+.reasoning-head[aria-expanded="false"] .caret { transform: rotate(-90deg); }
+
+/* ---------------- 工具步骤明细 ---------------- */
+.step { display: block; padding: 2px 0; white-space: normal; }
+.step-row {
+  width: 100%; display: flex; align-items: center; gap: 8px;
+  background: transparent; border: 0; padding: 3px 0; text-align: left;
+  color: var(--muted); font-family: var(--font-mono); font-size: 12px;
+  white-space: nowrap; cursor: default;
+}
+.step-row:has(.step-caret) { cursor: pointer; }
+.step-row:hover { color: var(--text); }
+.step-title { flex: 0 0 auto; color: var(--text); }
+.step-target {
+  flex: 1 1 auto; min-width: 0; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis;
+}
+.step-stats { flex: 0 0 auto; color: var(--accent); font-size: 11px; }
+.step-time { flex: 0 0 auto; color: var(--faint); font-size: 11px; }
+.step-caret { flex: 0 0 auto; display: flex; color: var(--faint); transform: rotate(-90deg); }
+.step-row.open .step-caret { transform: none; }
+.step-detail {
+  margin: 4px 0 8px 22px; border: 1px solid var(--border);
+  border-radius: 6px; overflow: hidden; background: var(--panel2);
+}
+.step-cmd, .step-out {
+  margin: 0; padding: 8px 10px; font-family: var(--font-mono);
+  font-size: 11.5px; line-height: 1.65; white-space: pre-wrap;
+  word-break: break-all; max-height: 260px; overflow: auto;
+}
+.step-cmd { color: var(--text); border-bottom: 1px solid var(--border); }
+.step-out { color: var(--muted); }
+.step-diff {
+  font-family: var(--font-mono); font-size: 11.5px; line-height: 1.6;
+  max-height: 300px; overflow: auto;
+}
+.step-diff .add { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.step-diff .del { color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
+.step-diff div { padding: 0 10px; white-space: pre-wrap; word-break: break-all; }

@@ -92,7 +92,8 @@ function finalizeToolCalls(acc) {
  * @param {number} [opts.maxTokens]
  * @param {AbortSignal} [opts.signal]
  * @param {(delta: string, full: string) => void} [opts.onDelta]
- * @returns {Promise<{content:string, toolCalls:Array, usage:object|null, finishReason:string|null}>}
+ * @param {(delta: string, full: string) => void} [opts.onReasoning] 思考链增量（DeepSeek/Anthropic/Gemini）
+ * @returns {Promise<{content:string, reasoning:string, toolCalls:Array, usage:object|null, finishReason:string|null}>}
  */
 async function streamChat(opts) {
   let lastErr;
@@ -130,7 +131,7 @@ async function streamChatOnce(opts) {
     url, apiKey, model, messages,
     tools, toolChoice,
     temperature = 0.7, maxTokens = 2048,
-    signal, onDelta,
+    signal, onDelta, onReasoning,
     protocol = 'openai-chat',
     headers: extraHeaders = {},
   } = opts;
@@ -183,10 +184,13 @@ async function streamChatOnce(opts) {
     // 否则整段正文会出现两遍。
     const parsed = adapter.parseJson(data, (delta) => {
       if (onDelta) onDelta(delta, delta);
+    }, (delta) => {
+      if (onReasoning) onReasoning(delta, delta);
     });
 
     return {
       content: parsed.content,
+      reasoning: parsed.reasoning || '',
       toolCalls: finalizeToolCalls(parsed.toolCalls),
       usage: parsed.usage,
       finishReason: parsed.finishReason,
@@ -204,9 +208,13 @@ async function streamChatOnce(opts) {
 
   let buffer = '';
   let content = '';
+  let reasoning = '';
   const parser = adapter.createParser((delta) => {
     content += delta;
     if (onDelta) onDelta(delta, content);
+  }, (delta) => {
+    reasoning += delta;
+    if (onReasoning) onReasoning(delta, reasoning);
   });
 
   try {
@@ -259,6 +267,7 @@ async function streamChatOnce(opts) {
   const parsed = parser.finish();
   return {
     content: parsed.content,
+    reasoning: parsed.reasoning || reasoning || '',
     toolCalls: finalizeToolCalls(parsed.toolCalls),
     usage: parsed.usage,
     finishReason: parsed.finishReason,
