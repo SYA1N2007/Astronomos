@@ -75,7 +75,13 @@ class SubAgentManager extends EventEmitter {
     return this.entries.filter((e) => e.status === 'running').length;
   }
 
-  _findStep(e, name) {
+  _findStep(e, name, id) {
+    // 同一轮里可能并发两个同名工具（比如两条 exec_command）。
+    // 只按名字找会把结果记到另一条上：失败的那个看起来成功。
+    if (id != null) {
+      const byId = e.steps.find((s) => s.id === id && s.status === 'running');
+      if (byId) return byId;
+    }
     for (let i = e.steps.length - 1; i >= 0; i--) {
       if (e.steps[i].kind === 'tool' && e.steps[i].name === name && e.steps[i].status === 'running') {
         return e.steps[i];
@@ -98,13 +104,14 @@ class SubAgentManager extends EventEmitter {
     agent.on('tool:start', (p) => {
       this._pushStep(entry, {
         kind: 'tool',
+        id: p?.id,
         name: p?.name || 'tool',
         status: 'running',
         text: compactArgs(p?.args),
       });
     });
     agent.on('tool:end', (p) => {
-      const step = this._findStep(entry, p?.name);
+      const step = this._findStep(entry, p?.name, p?.id);
       if (step) {
         step.status = p?.ok === false ? 'error' : 'ok';
         step.duration = p?.duration ?? 0;
@@ -141,6 +148,9 @@ class SubAgentManager extends EventEmitter {
       const idx = this.entries.findIndex((e) => e.status !== 'running');
       if (idx >= 0) {
         const [removed] = this.entries.splice(idx, 1);
+        // 已从池子里移除的 agent 也要归还 MCP 连接，否则是静默泄漏
+        Promise.resolve(removed.agent?.closeMCP?.()).catch(() => {});
+        removed.agent = null;
         // 不通知的话界面上会永远留着这条已经被淘汰的卡片
         this.emit('removed', { id: removed.id });
       } else return { ok: false, error: `子代理已达上限（${this.maxTotal}）` };

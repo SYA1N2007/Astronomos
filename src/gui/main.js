@@ -190,6 +190,30 @@ function bind(sessionId, agent) {
   });
 }
 
+/** 写盘前确认。父子会话共用同一个函数，否则子代理会绕过 diff 确认直接写文件。 */
+function makeWriteGuard(sessionId, title) {
+  return async (req) => {
+    if (appSettings.autoApprove) return true;
+    if (!win || win.isDestroyed()) return true;   // 没有界面时不要卡死
+    const id = ++approvalSeq;
+    return await new Promise((resolve) => {
+      pendingApprovals.set(id, resolve);
+      emit('approval:request', sessionId, {
+        id,
+        title,
+        tool: req.tool,
+        path: req.path,
+        diff: req.diff,
+        conflict: req.conflict,
+      });
+      // 五分钟没人理就当拒绝，避免 agent 永久挂住
+      setTimeout(() => {
+        if (pendingApprovals.delete(id)) resolve(false);
+      }, 5 * 60 * 1000);
+    });
+  };
+}
+
 /**
  * 给某个会话造一个子 Agent。子代理不递归：新 Agent 上没有注册 spawn_agent。
  * 它继承父会话的工作区、权限、shell、provider 和 model，
@@ -222,25 +246,8 @@ function makeSubAgent(parentId, childId, task) {
   }
 
   // 写入审批沿用父会话的设置，弹窗也挂在父会话上（子代理没有自己的窗口）
-  agent.setWriteGuard(async (req) => {
-    if (appSettings.autoApprove) return true;
-    if (!win || win.isDestroyed()) return true;
-    const id = ++approvalSeq;
-    return await new Promise((resolve) => {
-      pendingApprovals.set(id, resolve);
-      emit('approval:request', parentId, {
-        id,
-        title: `子代理 ${childId} · ${String(task).replace(/\s+/g, ' ').slice(0, 20)}`,
-        tool: req.tool,
-        path: req.path,
-        diff: req.diff,
-        conflict: req.conflict,
-      });
-      setTimeout(() => {
-        if (pendingApprovals.delete(id)) resolve(false);
-      }, 5 * 60 * 1000);
-    });
-  });
+  const childTitle = `子代理 ${childId} · ${String(task).replace(/\s+/g, ' ').slice(0, 20)}`;
+  agent.setWriteGuard(makeWriteGuard(parentId, childTitle));
 
   return agent;
 }
@@ -267,26 +274,7 @@ function bootSession(entry) {
     },
   });
   // 写盘前确认：默认开启，可在设置里关掉（关掉后仍会留快照，/undo 依然可用）
-  agent.setWriteGuard(async (req) => {
-    if (appSettings.autoApprove) return true;
-    if (!win || win.isDestroyed()) return true;   // 没有界面时不要卡死
-    const id = ++approvalSeq;
-    return await new Promise((resolve) => {
-      pendingApprovals.set(id, resolve);
-      emit('approval:request', entry.id, {
-        id,
-        title: entry.title,
-        tool: req.tool,
-        path: req.path,
-        diff: req.diff,
-        conflict: req.conflict,
-      });
-      // 五分钟没人理就当拒绝，避免 agent 永久挂住
-      setTimeout(() => {
-        if (pendingApprovals.delete(id)) resolve(false);
-      }, 5 * 60 * 1000);
-    });
-  });
+  agent.setWriteGuard(makeWriteGuard(entry.id, entry.title));
 
   // 敏感能力：默认取设置里的值（用户主动配置），会话级覆盖；ask 档走原生确认框。
   agent.setCaps(appSettings.caps || {});
