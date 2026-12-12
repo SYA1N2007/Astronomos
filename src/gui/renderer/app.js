@@ -642,7 +642,7 @@ function refreshQueue() {
   if (!banner) return;
   const s = sessions.find((x) => x.id === activeId);
   const q = s?.queue || [];
-  banner.hidden = !s?.busy || q.length === 0;
+  banner.hidden = q.length === 0;
   $('queue-count').textContent = `⏳ 排队中 ${q.length} 条`;
   // 已经出队的消息要摘掉「排队中」标记，否则会一直挂着
   const ids = new Set(q.map((x) => x.id));
@@ -659,12 +659,13 @@ function updateTopbar() {
   const s = sessions.find((x) => x.id === activeId);
   $('session-title').textContent = s?.title || '新会话';
   $('status-dot').classList.toggle('busy', !!s?.busy);
-  const isSending = sendingSessions.has(activeId);
   const blocked = !!s?.busy && busyBehavior !== 'queue';
-  $('send-btn').disabled = blocked || isSending;
+  // 排队模式下不能因为 IPC 还在等整轮跑完就禁用按钮，否则只能按 Enter 不能点按钮。
+  // 防重复靠 send() 里同步置 busy，不靠 sendingSessions。
+  $('send-btn').disabled = blocked || !activeId;
   $('send-label').textContent = s?.busy
     ? (busyBehavior === 'queue' ? '运行中 · 可排队' : '运行中')
-    : (isSending ? '发送中' : '发送');
+    : '发送';
   $('abort-btn').disabled = !s?.busy;
   refreshQueue();
   paintMode(s);
