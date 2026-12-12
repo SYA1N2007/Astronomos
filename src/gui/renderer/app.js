@@ -1121,9 +1121,85 @@ document.addEventListener('click', (e) => {
 
 // ---------------------------------------------------------------- 设置
 
+async function refreshSkills() {
+  const box = $('skills-list');
+  const meta = $('plugin-meta');
+  if (!box) return;
+  if (!activeId) {
+    box.innerHTML = '<p class="muted">先打开一个会话</p>';
+    if (meta) meta.textContent = '';
+    return;
+  }
+  const r = await astro.skillsList(activeId);
+  if (!r.ok) {
+    box.innerHTML = `<p class="muted">加载失败：${esc(r.error || '未知错误')}</p>`;
+    return;
+  }
+  renderSkills(r);
+}
+
+function renderSkills(state) {
+  const box = $('skills-list');
+  const meta = $('plugin-meta');
+  const skills = state.skills || [];
+  if (!skills.length) {
+    box.innerHTML = '<p class="muted">还没有技能。把含 skill.md 的目录复制到 '
+      + '<code>.astronomos/skills/</code>，或点下面的按钮安装。</p>';
+  } else {
+    box.innerHTML = skills.map((s) => `
+      <div class="skill-item ${s.active ? 'active' : ''}">
+        <div class="skill-info">
+          <div class="skill-name">${esc(s.name)}${s.active ? '<span class="skill-on">已启用</span>' : ''}</div>
+          <p class="muted">${esc(s.description || '无描述')}</p>
+          ${s.tools && s.tools.length
+            ? `<p class="muted">工具白名单：${esc(s.tools.join(', '))}</p>` : ''}
+        </div>
+        <div class="skill-actions">
+          <button class="ghost-btn" data-toggle="${esc(s.name)}" data-active="${s.active ? 1 : 0}">${s.active ? '停用' : '启用'}</button>
+          <button class="danger-btn" data-remove="${esc(s.name)}">删除</button>
+        </div>
+      </div>`).join('');
+  }
+
+  box.querySelectorAll('[data-toggle]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const active = btn.dataset.active === '1';
+      const r = await astro.skillsToggle(activeId, btn.dataset.toggle, !active);
+      if (!r.ok) UI.toast(r.error || '切换失败', 'err');
+      else renderSkills(r);
+    });
+  });
+  box.querySelectorAll('[data-remove]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const name = btn.dataset.remove;
+      const ok = await UI.confirm({
+        title: '删除技能',
+        text: `确定删除「${name}」？目录会被移除，无法撤销。`,
+        okText: '删除',
+        danger: true,
+      });
+      if (!ok) return;
+      const r = await astro.skillsRemove(activeId, name);
+      if (!r.ok) UI.toast(r.error || '删除失败', 'err');
+      else renderSkills(r);
+    });
+  });
+
+  if (meta) {
+    const plugins = state.pluginTools || [];
+    const errors = state.errors || [];
+    const parts = [];
+    parts.push(plugins.length ? `插件工具 ${plugins.length} 个：${plugins.join('、')}` : '没有加载插件工具');
+    if (errors.length) parts.push(`加载错误 ${errors.length} 条：${errors.join('；')}`);
+    meta.textContent = parts.join('　·　');
+    meta.classList.toggle('has-error', errors.length > 0);
+  }
+}
+
 async function openSettings() {
   $('settings-mask').hidden = false;
   await loadProviders();
+  await refreshSkills();
   const catalog = await astro.providerCatalog();
   $('catalog-select').innerHTML = catalog.map((p) =>
     `<option value="${esc(p.id)}">${esc(p.name)} — ${esc(p.protocol)}</option>`).join('');
@@ -1182,7 +1258,15 @@ document.querySelectorAll('.modal-tabs .tab').forEach((tab) => {
     document.querySelectorAll('.modal-tabs .tab').forEach((t) => t.classList.remove('active'));
     tab.classList.add('active');
     for (const name of ['providers', 'general']) $(`tab-${name}`).hidden = name !== tab.dataset.tab;
+    if (tab.dataset.tab === 'general') refreshSkills();
   });
+});
+$('skill-install').addEventListener('click', async () => {
+  const r = await astro.skillsInstall(activeId);
+  if (r.canceled) return;
+  if (!r.ok) return UI.toast(r.error || '安装失败', 'err');
+  renderSkills(r);
+  UI.toast('技能已安装', 'ok');
 });
 $('add-from-catalog').addEventListener('click', async () => {
   const wasLegacy = !!modelInfo?.legacy;

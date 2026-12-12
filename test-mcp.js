@@ -114,6 +114,9 @@ async function main() {
     const toolNames = agent.tools.listTools();
     assert.ok(toolNames.includes('echo'), 'echo should be registered');
     assert.ok(toolNames.includes('add'), 'add should be registered');
+    const schemaNames = agent.tools.getToolSchemas().map((s) => s.function.name);
+    assert.ok(schemaNames.includes('echo'), 'MCP tool must be visible to the model via schema');
+    assert.ok(schemaNames.includes('add'), 'MCP tool must be visible to the model via schema');
     await agent.closeMCP();
   });
 

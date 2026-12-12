@@ -460,6 +460,65 @@ function registerIpc() {
     catch (err) { return { ok: false, error: err.message }; }
   });
 
+  // ---------------------------------------------------------------- 技能与插件
+  function skillState(id) {
+    const rec = sessions.get(id);
+    if (!rec) return { ok: false, error: '会话不存在' };
+    const agent = rec.agent;
+    return {
+      ok: true,
+      skills: agent.listSkills(),
+      tools: agent.tools.listTools(),
+      pluginTools: agent.pluginToolNames || [],
+      errors: agent.pluginErrors || [],
+    };
+  }
+
+  function reloadAllSkills() {
+    for (const rec of sessions.values()) {
+      try { rec.agent._reloadSkills?.(); } catch { /* 单个会话失败不影响其他 */ }
+    }
+  }
+
+  ipcMain.handle('skills:list', (_e, { id }) => skillState(id));
+
+  ipcMain.handle('skills:toggle', (_e, { id, name, active }) => {
+    const agent = sessions.get(id)?.agent;
+    if (!agent) return { ok: false, error: '会话不存在' };
+    const changed = active ? agent.activateSkill(name) : agent.deactivateSkill(name);
+    if (!changed) return { ok: false, error: `没有这个技能：${name}` };
+    return skillState(id);
+  });
+
+  ipcMain.handle('skills:install', async (_e, { id }) => {
+    const agent = sessions.get(id)?.agent;
+    if (!agent) return { ok: false, error: '会话不存在' };
+    const picked = await dialog.showOpenDialog(win, {
+      title: '选择技能目录（目录里要有 skill.md）',
+      properties: ['openDirectory'],
+    });
+    if (picked.canceled || !picked.filePaths?.length) return { ok: false, canceled: true };
+    try {
+      agent.installSkill(picked.filePaths[0]);
+      reloadAllSkills();
+      return skillState(id);
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('skills:remove', (_e, { id, name }) => {
+    const agent = sessions.get(id)?.agent;
+    if (!agent) return { ok: false, error: '会话不存在' };
+    try {
+      agent.removeSkill(name);
+      reloadAllSkills();
+      return skillState(id);
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
   // 会话级敏感能力：不写盘，关掉会话就没了。
   ipcMain.handle('agent:caps', (_e, { id, caps }) => {
     try {

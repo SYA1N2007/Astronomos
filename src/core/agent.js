@@ -236,6 +236,7 @@ class Agent extends EventEmitter {
     // 加载本地插件
     this.skills = [];
     this.pluginErrors = [];
+    this.pluginToolNames = [];
     this.mcpKeys = [];
     this._loadPlugins();
     // MCP is async; fire and forget. Tools register when ready.
@@ -368,7 +369,13 @@ class Agent extends EventEmitter {
     // 注册工具插件
     for (const tool of result.tools) {
       try {
-        this.tools.registerTool(tool.name, tool.execute);
+        // 不能覆盖内置工具：执行函数换了但 schema 还是内置的，模型会按旧参数调用
+        if (this.tools.hasTool(tool.name)) {
+          this.pluginErrors.push(`插件工具 ${tool.name} 与已有工具重名，已跳过`);
+          continue;
+        }
+        this.tools.registerTool(tool.name, tool.execute, tool.schema);
+        this.pluginToolNames.push(tool.name);
         this.emit('info', { text: `插件工具已加载：${tool.name}` });
       } catch (err) {
         this.pluginErrors.push(`工具 ${tool.name} 注册失败：${err.message}`);
@@ -422,12 +429,24 @@ class Agent extends EventEmitter {
         this.mcpKeys.push(key);
 
         for (const tool of tools) {
+          const toolName = tool.name;
+          if (this.tools.hasTool(toolName)) {
+            this.pluginErrors.push(`MCP 工具 ${toolName} 与已有工具重名，已跳过`);
+            continue;
+          }
           // Bind the client so the wrapper can call it
           const clientRef = client;
-          const toolName = tool.name;
           this.tools.registerTool(toolName, async (params) => {
             return clientRef.callTool(toolName, params);
+          }, {
+            type: 'function',
+            function: {
+              name: toolName,
+              description: tool.description || '',
+              parameters: tool.schema || { type: 'object', properties: {}, additionalProperties: false },
+            },
           });
+          this.pluginToolNames.push(toolName);
         }
 
         this.emit('info', {
@@ -780,7 +799,10 @@ class Agent extends EventEmitter {
   /** 把历史转成 messages 数组；按当前模式选择 tool 消息格式 */
   buildMessages(userInput) {
     // 系统提示词 + 激活技能的追加内容
-    let systemContent = buildSystemPrompt({ nativeTools: this.nativeTools });
+    let systemContent = buildSystemPrompt({
+      nativeTools: this.nativeTools,
+      schemas: this._getAllowedToolSchemas(),
+    });
     const activeSkillPrompts = [];
     for (const name of this.activeSkills) {
       const skill = this.skills.find((s) => s.name === name);
@@ -1102,9 +1124,7 @@ class Agent extends EventEmitter {
    * If any active skill declares a tools list, only those tools are available.
    * Union of all active skills' whitelists is used.
    */
-  _getFilteredToolSchemas() {
-    if (!this.nativeTools) return undefined;
-
+  _getAllowedToolSchemas() {
     const allSchemas = this.tools.getToolSchemas();
     const activeWithWhitelist = this.skills.filter(
       (s) => this.activeSkills.has(s.name) && s.tools && s.tools.length > 0
@@ -1112,14 +1132,18 @@ class Agent extends EventEmitter {
 
     if (activeWithWhitelist.length === 0) return allSchemas;
 
-    // Union of all active skills' tool whitelists
+    // Union of all active skills' tool whitelists.
+    // 白名单写了不存在的工具时返回空数组，而不是悄悄退回「全部工具」——
+    // 否则声明了限制却拿到全部权限，比不写白名单更危险。
     const allowed = new Set();
     for (const skill of activeWithWhitelist) {
       for (const t of skill.tools) allowed.add(t);
     }
+    return allSchemas.filter((s) => allowed.has(s.function.name));
+  }
 
-    const filtered = allSchemas.filter((s) => allowed.has(s.function.name));
-    return filtered.length > 0 ? filtered : allSchemas;
+  _getFilteredToolSchemas() {
+    return this.nativeTools ? this._getAllowedToolSchemas() : undefined;
   }
 
   async _callLLM({ messages, router, onText, onReasoning }) {

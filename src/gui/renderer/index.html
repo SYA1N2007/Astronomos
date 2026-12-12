@@ -219,6 +219,18 @@
 
           <div class="setting-section">
             <div class="setting-section-head">
+              <div><b>技能与插件</b><p class="muted">技能是提示词包，插件是本地工具；放在工作区 <code>.astronomos/</code> 下，所有会话共用</p></div>
+            </div>
+            <div id="skills-list" class="skills-list"><p class="muted">加载中…</p></div>
+            <div class="setting-row">
+              <div><b>安装技能</b><p class="muted">选择一个包含 <code>skill.md</code> 的目录，复制到工作区技能目录</p></div>
+              <button id="skill-install" class="ghost-btn" type="button">选择目录…</button>
+            </div>
+            <p class="muted plugin-meta" id="plugin-meta"></p>
+          </div>
+
+          <div class="setting-section">
+            <div class="setting-section-head">
               <div><b>敏感能力</b><p class="muted">独立于文件范围与 shell。默认全部拒绝，模型无法申请，只能你在这里主动开启</p></div>
             </div>
             <div class="setting-row cap-row">

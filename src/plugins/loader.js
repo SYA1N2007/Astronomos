@@ -155,6 +155,7 @@ function parseFrontmatter(content) {
 function loadSkills(workspaceRoot) {
   const dir = path.join(workspaceRoot, PLUGIN_DIR, SKILLS_SUBDIR);
   const result = { loaded: [], errors: [] };
+  const seen = new Map();   // name -> dir，重名会让 /skill <name> 变成随机命中
 
   let entries;
   try {
@@ -195,8 +196,23 @@ function loadSkills(workspaceRoot) {
       ? body.trim() + '\n\n## Examples\n' + examples
       : body.trim();
 
+    const name = fm.name || entry.name;
+    if (!name || !String(name).trim()) {
+      result.errors.push({ error: '技能名为空', dir: skillDir });
+      continue;
+    }
+    const key = String(name).toLowerCase();
+    if (seen.has(key)) {
+      result.errors.push({
+        error: `技能重名：${name}（已跳过 ${skillDir}，与 ${seen.get(key)} 冲突）`,
+        dir: skillDir,
+      });
+      continue;
+    }
+    seen.set(key, skillDir);
+
     result.loaded.push({
-      name: fm.name || entry.name,
+      name,
       description: fm.description || '',
       tools: fm.tools ? fm.tools.split(',').map((s) => s.trim()).filter(Boolean) : null,
       prompt: fullPrompt,

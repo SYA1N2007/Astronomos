@@ -38,7 +38,7 @@ Rules:
  * @returns {string}
  */
 function buildSystemPrompt(opts = {}) {
-  const { nativeTools = true } = opts;
+  const { nativeTools = true, schemas } = opts;
   let prompt = String(SYSTEM_PROMPT);
 
   if (nativeTools) {
@@ -46,8 +46,8 @@ function buildSystemPrompt(opts = {}) {
     // 原生模式下工具清单由 schema 提供，去掉硬编码列表避免冲突
     prompt = prompt.replace(AVAILABLE_TOOLS_RE, '**Available Tools**\n\nSee the tool definitions provided by the API.\n');
   } else {
-    // 文本模式：工具清单换成 schema 生成的版本，保证包含 edit_file
-    const described = describeToolsForPrompt();
+    // 文本模式：工具清单换成 schema 生成的版本，保证包含 edit_file 和动态插件
+    const described = describeToolsForPrompt(schemas);
     prompt = prompt.replace(AVAILABLE_TOOLS_RE, `**Available Tools**\n\n${described}\n`);
   }
 

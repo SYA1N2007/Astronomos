@@ -340,7 +340,9 @@ Selecting a command completes it into the input (`/model `). Selecting a skill a
 /skill rm code-review     # delete an installed skill
 ```
 
-`/skill add` copies the directory into `.astronomos/skills/<name>/` and rescans, so the new skill is usable without a restart.
+`/skill add` copies the directory into `.astronomos/skills/<name>/` and rescans, so the new skill is usable without a restart. The GUI exposes the same list under **Settings → 通用 → 技能与插件**, with enable/disable, install-from-directory, delete, and the loaded plugin tools plus any load errors.
+
+Tool plugins in `.astronomos/tools/` must export a `schema` (or `parameters`) so the model can see them. Registration now carries that schema into both native function calling and the text-protocol prompt; a plugin that reuses a built-in name is rejected instead of silently replacing its schema. `/plugin` in the CLI and the same GUI section show what loaded and what failed.
 
 ## Session & Cancellation
 

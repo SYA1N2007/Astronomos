@@ -30,6 +30,32 @@ const {
 const { applyEdits, summarizeDiff } = require('./edit');
 const { TOOL_SCHEMAS } = require('./schemas');
 
+const EMPTY_PARAMS = { type: 'object', properties: {}, additionalProperties: false };
+
+/** 插件/MCP 传来的 schema 可能是标准 function 包装，也可能只是参数 JSON Schema */
+function normalizeToolSchema(name, schema) {
+  if (!schema || typeof schema !== 'object') return null;
+  if (schema.type === 'function' && schema.function) {
+    return {
+      type: 'function',
+      function: {
+        ...schema.function,
+        name: schema.function.name || name,
+        description: schema.function.description || '',
+        parameters: schema.function.parameters || EMPTY_PARAMS,
+      },
+    };
+  }
+  return {
+    type: 'function',
+    function: {
+      name,
+      description: schema.description || '',
+      parameters: schema.parameters || schema,
+    },
+  };
+}
+
 // 命令名只允许这些字符 —— 杜绝 "node; rm -rf /" 这类注入
 const SAFE_COMMAND_RE = /^[A-Za-z0-9._-]+$/;
 // argv 模式下参数原样传递，只有控制字符真正危险
@@ -154,6 +180,7 @@ class ToolRegistry {
   constructor(policy, options = {}) {
     this.policy = policy || loadPolicy();
     this.tools = new Map();
+    this.schemas = new Map();
     // 写盘前快照（撤销用）与可选的人工审批钩子
     this.snapshots = options.snapshots || null;
     this.guard = options.guard || null;
@@ -266,14 +293,41 @@ class ToolRegistry {
     this.registerTool('search_code', this._searchCode.bind(this));
   }
 
-  registerTool(name, fn) { this.tools.set(name, fn); }
-  unregisterTool(name) { this.tools.delete(name); }
+  /**
+   * 注册工具。
+   * @param {string} name
+   * @param {Function} fn
+   * @param {object} [schema] OpenAI function schema，或裸 JSON Schema。
+   *   插件和 MCP 工具必须带 schema，否则模型看不到它——注册了也调不到。
+   */
+  registerTool(name, fn, schema) {
+    this.tools.set(name, fn);
+    const normalized = normalizeToolSchema(name, schema);
+    if (normalized) {
+      this.schemas.set(name, normalized);
+    } else if (!this.schemas.has(name)) {
+      // 内置工具：schema 在静态表里，按名字补上
+      const builtin = TOOL_SCHEMAS.find((s) => s.function.name === name);
+      if (builtin) this.schemas.set(name, builtin);
+    }
+  }
+
+  unregisterTool(name) {
+    this.tools.delete(name);
+    this.schemas.delete(name);
+  }
+
+  hasTool(name) { return this.tools.has(name); }
   listTools() { return Array.from(this.tools.keys()); }
 
-  /** 供原生 function calling 使用的 schema（只包含已注册的工具） */
+  /** 供原生 function calling 使用的 schema（内置 + 插件 + MCP，只含已注册的） */
   getToolSchemas() {
-    const names = new Set(this.tools.keys());
-    return TOOL_SCHEMAS.filter((s) => names.has(s.function.name));
+    const out = [];
+    for (const name of this.tools.keys()) {
+      const schema = this.schemas.get(name);
+      if (schema) out.push(schema);
+    }
+    return out;
   }
 
   _toolError(err) {

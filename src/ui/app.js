@@ -722,6 +722,7 @@ class App {
         this._pushInfo('/caps [项] [deny|allow]  敏感能力（secret|inline|network|all），默认全拒绝');
         this._pushInfo('/add <路径>  添加文件　/files  查看附件　/drop  清空附件');
         this._pushInfo('/skill [名称]  激活技能　/skill add <目录>  安装　/skill rm <名称>  删除');
+        this._pushInfo('/plugin  查看已加载的插件工具与错误');
         this._pushInfo('/session [list|new|<id>|close|rename]  多任务会话　/steps  折叠步骤');
         this._pushInfo('快捷键：Tab 切换会话　Ctrl+T 新任务　u 撤回　y 复制　m 切换模型');
         this._pushInfo('输入 / 打开面板（搜索命令与技能）　@路径 附带文件');
@@ -1062,6 +1063,20 @@ class App {
         const off = parts[1] && parts[1].toLowerCase() === 'off';
         if (off) a.deactivateSkill(parts[0]);
         else a.activateSkill(parts[0]);
+        break;
+      }
+
+      case 'plugin':
+      case 'plugins': {
+        const tools = a.pluginToolNames || [];
+        const errs = a.pluginErrors || [];
+        this._pushInfo(tools.length
+          ? `插件工具 ${tools.length} 个：${tools.join(', ')}`
+          : '没有加载插件工具。在 .astronomos/tools/ 下放 .js 文件');
+        if (errs.length) {
+          this._pushInfo(`加载错误 ${errs.length} 条：`);
+          for (const e of errs) this._pushInfo(`  ${e}`);
+        }
         break;
       }
 

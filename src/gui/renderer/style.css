@@ -965,3 +965,24 @@ input::placeholder { color: var(--faint); }
 .step-diff .add { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .step-diff .del { color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
 .step-diff div { padding: 0 10px; white-space: pre-wrap; word-break: break-all; }
+
+/* 技能与插件 */
+.skills-list { display: flex; flex-direction: column; gap: 8px; margin: 6px 0 10px; }
+.skill-item {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel2);
+}
+.skill-item.active { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.skill-info { min-width: 0; }
+.skill-info p { margin: 3px 0 0; font-size: 11px; line-height: 1.5; }
+.skill-name { font-size: 12.5px; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 8px; }
+.skill-on {
+  font-size: 10px; font-weight: 500; color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: 999px; padding: 1px 7px;
+}
+.skill-actions { display: flex; flex: 0 0 auto; gap: 6px; }
+.skill-actions .ghost-btn, .skill-actions .danger-btn { padding: 4px 9px; font-size: 11px; }
+.plugin-meta { margin: 2px 0 0; font-size: 11px; line-height: 1.5; word-break: break-word; }
+.plugin-meta.has-error { color: var(--err); }
