@@ -37,6 +37,7 @@ let sessions = [];
 let activeId = null;
 let modelInfo = null;
 let showSteps = true;
+let busyBehavior = 'queue';
 // 正在发送的会话 id。按会话区分，多个会话可以各自跑各自的轮次。
 const sendingSessions = new Set();
 let searchTerm = '';
@@ -269,12 +270,18 @@ function emptyStateEl() {
 function buildItemEl(item) {
   if (item.kind === 'user') {
     const el = document.createElement('div');
-    el.className = 'msg user';
+    el.className = `msg user${item.queued ? ' queued' : ''}`;
     const body = document.createElement('div');
     body.className = 'body';
     const pre = document.createElement('pre');
     pre.textContent = item.text;          // 用户输入按纯文本显示，不解析 markdown
     body.appendChild(pre);
+    if (item.queued) {
+      const tag = document.createElement('span');
+      tag.className = 'queue-tag';
+      tag.textContent = '⏳ 排队中';
+      body.appendChild(tag);
+    }
     el.innerHTML = '<div class="avatar">你</div>';
     el.appendChild(body);
     return el;
@@ -630,13 +637,36 @@ function paintMode(s) {
     : '敏感能力默认全部拒绝。点此到设置里查看。';
 }
 
+function refreshQueue() {
+  const banner = $('queue-banner');
+  if (!banner) return;
+  const s = sessions.find((x) => x.id === activeId);
+  const q = s?.queue || [];
+  banner.hidden = !s?.busy || q.length === 0;
+  $('queue-count').textContent = `⏳ 排队中 ${q.length} 条`;
+  // 已经出队的消息要摘掉「排队中」标记，否则会一直挂着
+  const ids = new Set(q.map((x) => x.id));
+  let changed = false;
+  for (const item of buf(activeId)) {
+    if (!item.queueId) continue;
+    const queued = ids.has(item.queueId);
+    if (item.queued !== queued) { item.queued = queued; changed = true; }
+  }
+  if (changed && s?.id === activeId) rebuild();
+}
+
 function updateTopbar() {
   const s = sessions.find((x) => x.id === activeId);
   $('session-title').textContent = s?.title || '新会话';
   $('status-dot').classList.toggle('busy', !!s?.busy);
   const isSending = sendingSessions.has(activeId);
-  $('send-btn').disabled = !!s?.busy || isSending;
-  $('send-label').textContent = s?.busy || isSending ? '运行中' : '发送';
+  const blocked = !!s?.busy && busyBehavior !== 'queue';
+  $('send-btn').disabled = blocked || isSending;
+  $('send-label').textContent = s?.busy
+    ? (busyBehavior === 'queue' ? '运行中 · 可排队' : '运行中')
+    : (isSending ? '发送中' : '发送');
+  $('abort-btn').disabled = !s?.busy;
+  refreshQueue();
   paintMode(s);
 }
 
@@ -936,6 +966,7 @@ astro.onEvent(({ type, sessionId, payload }) => {
       if (s) Object.assign(s, payload);
       if (isActive) updateTopbar();
       renderSessions();
+      refreshQueue();
       break;
     }
     case 'caps': {
@@ -1015,14 +1046,34 @@ async function send() {
   // 锁按会话算，不能用一个全局标志：A 在跑时切到 B，B 就发不出去了，
   // 而且不会有任何提示。sid 也固定下来，中途切会话时结果不能画到别人身上。
   const sid = activeId;
-  if (!text || sendingSessions.has(sid)) return;
+  if (!text) return;
+  const session = sessions.find((x) => x.id === sid);
+  const wasBusy = !!session?.busy;
+  if (wasBusy && busyBehavior !== 'queue') {
+    UI.toast('当前会话正在运行，可到设置里开启「排队发送」', 'err');
+    return;
+  }
+  // 本地先置 busy，避免第一条 IPC 还没回来时连点两条都当成"空闲"直接发。
+  // 不能用 sendingSessions 拦截第二条——排队模式下第一条的 IPC 要等整轮跑完才返回。
+  if (!wasBusy && session) session.busy = true;
   sendingSessions.add(sid);
   updateTopbar();
   input.value = '';
-  pushItem(sid, { kind: 'user', text });
+  const item = { kind: 'user', text };
+  pushItem(sid, item);
   try {
     const r = await astro.send(sid, text);
-    if (!r.ok) pushItem(sid, { kind: 'error', text: `发送失败：${r.error}` });
+    if (!r.ok) {
+      if (!wasBusy && session) session.busy = false;
+      pushItem(sid, { kind: 'error', text: `发送失败：${r.error}` });
+    } else if (r.queued) {
+      item.queued = true;
+      item.queueId = r.queueId;
+      if (session) session.queue = r.queue;
+      if (sid === activeId) rebuild();
+    } else if (r.queue) {
+      if (session) session.queue = r.queue;
+    }
   } finally {
     sendingSessions.delete(sid);
   }
@@ -1205,6 +1256,9 @@ async function openSettings() {
   const s = await astro.getSettings();
   $('show-steps').checked = s.showSteps !== false;
   $('auto-approve').checked = !s.autoApprove;
+  busyBehavior = s.busyBehavior === 'notify' ? 'notify' : 'queue';
+  $('busy-behavior').value = busyBehavior;
+  updateTopbar();
   const activeCaps = sessions.find((x) => x.id === activeId)?.caps;
   paintCaps(activeCaps || s.caps);
   const un = await astro.uninstallInfo().catch(() => null);
@@ -1316,6 +1370,37 @@ $('show-steps').addEventListener('change', (e) => {
   showSteps = e.target.checked;
   rebuild();
   astro.setSettings({ showSteps });
+});
+
+$('busy-behavior').addEventListener('change', async (e) => {
+  busyBehavior = e.target.value === 'notify' ? 'notify' : 'queue';
+  await astro.setSettings({ busyBehavior });
+  updateTopbar();
+});
+
+$('queue-cancel-next').addEventListener('click', async () => {
+  const next = sessions.find((x) => x.id === activeId)?.queue?.[0];
+  if (!next) return;
+  const r = await astro.queueCancel(activeId, next.id);
+  if (!r.ok) return UI.toast(r.error || '取消失败', 'err');
+  const s = sessions.find((x) => x.id === activeId);
+  if (s) s.queue = r.queue;
+  refreshQueue();
+});
+
+$('queue-clear').addEventListener('click', async () => {
+  const r = await astro.queueClear(activeId);
+  if (!r.ok) return UI.toast(r.error || '清空失败', 'err');
+  const s = sessions.find((x) => x.id === activeId);
+  if (s) s.queue = r.queue;
+  refreshQueue();
+  UI.toast(`已清空 ${r.removed} 条排队消息`, 'ok');
+});
+
+$('abort-btn').addEventListener('click', async () => {
+  const r = await astro.abort(activeId);
+  if (!r?.ok) return UI.toast(r?.error || '中止失败', 'err');
+  UI.toast(r.queued ? `已中止当前任务，队列保留 ${r.queued} 条` : '已中止当前任务', 'info');
 });
 
 $('undo-btn').addEventListener('click', async () => {
@@ -1515,6 +1600,8 @@ document.addEventListener('keydown', (e) => {
   $('auto-approve').checked = !settings.autoApprove;
   showSteps = settings.showSteps !== false;
   $('show-steps').checked = showSteps;
+  busyBehavior = settings.busyBehavior === 'notify' ? 'notify' : 'queue';
+  $('busy-behavior').value = busyBehavior;
   if (info?.workspace) $('workspace-path').textContent = info.workspace;
   paintCaps(settings.caps);
   if (info?.version) {

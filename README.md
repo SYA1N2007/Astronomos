@@ -350,6 +350,10 @@ Tool plugins in `.astronomos/tools/` must export a `schema` (or `parameters`) so
 - Ctrl+C now reports `aborted` instead of `error`, and rolls back a user message that produced no reply so it does not pollute the next turn.
 - Retries have a total time budget (90s by default) so a flaky endpoint cannot hang the session for minutes.
 
+### Queued sends
+
+**Settings → 通用 → 繁忙时的发送行为** has two modes. `提示忙碌` rejects a new message while the session is running. `排队发送` (default) accepts it into a per-session FIFO: the message is marked `排队中`, a bar above the composer shows the count, and each queued item runs after the current one finishes. You can cancel the next item or clear the whole queue; **中止** stops only the current run and the queue continues. A failed run does not block later items. The queue lives in memory only and is discarded when the app exits.
+
 ## Parallel Tasks & Visible Steps
 
 ### Several tasks at once

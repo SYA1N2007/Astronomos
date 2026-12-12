@@ -98,6 +98,12 @@
           </div>
           <button id="setup-open" class="primary-btn">去配置</button>
         </div>
+        <div class="queue-banner" id="queue-banner" hidden>
+          <span class="queue-count" id="queue-count"></span>
+          <span class="muted">当前任务结束后按顺序执行</span>
+          <button id="queue-cancel-next" class="mini-btn" type="button">取消下一条</button>
+          <button id="queue-clear" class="mini-btn danger" type="button">清空</button>
+        </div>
         <div class="composer">
           <textarea id="input" rows="3" placeholder="给 Agent 下达任务… （Enter 发送，Shift+Enter 换行）"></textarea>
           <div class="composer-bar">
@@ -109,6 +115,7 @@
               <span class="hint">Enter 发送　Shift+Enter 换行</span>
             </div>
             <div class="composer-right">
+              <button id="abort-btn" class="mini-btn danger" type="button" disabled title="中止当前任务，队列里的消息会保留">中止</button>
               <button id="model-btn" class="model-btn" title="选择模型">
                 <svg class="ico ico-sm" viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1.5"/><path d="M6.5 2v2.5M9.5 2v2.5M6.5 11.5V14M9.5 11.5V14M2 6.5h2.5M2 9.5h2.5M11.5 6.5H14M11.5 9.5H14"/></svg>
                 <span id="model-label">加载中…</span>
@@ -203,10 +210,12 @@
             <div><b>写入前确认</b><p class="muted">改已有文件前先看 diff 再决定；关掉后仍然可以撤销</p></div>
             <label class="switch"><input type="checkbox" id="auto-approve" aria-label="写入前确认"><span></span></label>
           </div>
-          <!-- 还没实现的选项先藏起来，摆着能改却没效果比没有更糟 -->
-          <div class="setting-row" hidden>
-            <div><b>繁忙时的发送行为</b><p class="muted">当前会话运行中是否允许继续排队</p></div>
-            <select id="busy-behavior"><option>提示忙碌</option><option>排队发送</option></select>
+          <div class="setting-row">
+            <div><b>繁忙时的发送行为</b><p class="muted">排队发送会在当前任务结束后按顺序执行；队列只保存在本次运行期间。提示忙碌则直接拒绝新消息</p></div>
+            <select id="busy-behavior" aria-label="繁忙时的发送行为">
+              <option value="notify">提示忙碌</option>
+              <option value="queue">排队发送</option>
+            </select>
           </div>
           <div class="setting-row">
             <div><b>工作区</b><p class="muted">文件工具的根目录，默认 exe 所在目录</p></div>

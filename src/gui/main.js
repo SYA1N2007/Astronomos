@@ -10,6 +10,7 @@ const path = require('path');
 const { app, BrowserWindow, ipcMain, shell, dialog, nativeTheme, Menu, screen, nativeImage } = require('electron');
 
 const { Agent } = require('../core/agent');
+const { MessageQueue } = require('../core/message-queue');
 const { SubAgentManager } = require('../core/subagents');
 const { ProviderStore } = require('../providers/store');
 const { CATALOG } = require('../providers/catalog');
@@ -42,7 +43,10 @@ function writeSettings(next) {
     fs.writeFileSync(settingsPath(), JSON.stringify(next, null, 2), 'utf-8');
   } catch { /* 设置写不进去不致命 */ }
 }
-let appSettings = { autoApprove: false, theme: 'starlight', icon: 'trails', showSteps: true };
+let appSettings = {
+  autoApprove: false, theme: 'starlight', icon: 'trails',
+  showSteps: true, busyBehavior: 'queue',
+};
 
 // ---------------------------------------------------------------- 图标
 
@@ -308,6 +312,7 @@ function bootSession(entry) {
     manager,
     title: entry.title,
     busy: false,
+    queue: new MessageQueue(),
     restored: restored.restored,
   });
   bind(entry.id, agent);
@@ -331,6 +336,7 @@ function sessionList() {
     id: s.id,
     title: s.title,
     busy: s.busy,
+    queue: s.queue.list(),
     messages: s.agent.history.length,
     model: s.agent.getModelInfo(),
     permission: s.agent.getPermissionMode(),
@@ -360,6 +366,7 @@ function registerIpc() {
     if (!rec) return { ok: false, error: '会话不存在' };
     if (sessions.size <= 1) return { ok: false, error: '至少保留一个会话' };
     if (rec.busy) rec.agent.abort();
+    rec.queue.clear();
     // 先解绑再关闭：closeAll 是异步的，期间子代理仍会 emit done，
     // 那些迟到事件会被转发到渲染进程，在已删除的会话下面重建孤儿记录。
     rec.manager?.removeAllListeners();
@@ -378,33 +385,95 @@ function registerIpc() {
     return { ok: true, list: sessionList() };
   });
 
-  ipcMain.handle('message:send', async (_e, { id, text }) => {
-    const rec = sessions.get(id);
-    if (!rec) return { ok: false, error: '会话不存在' };
-    if (rec.busy) return { ok: false, error: '这个会话正在运行' };
-    if (!String(text || '').trim()) return { ok: false, error: '空消息' };
+  function emitQueue(rec) {
+    emit('session:updated', rec.id, {
+      title: rec.title,
+      busy: rec.busy,
+      queue: rec.queue.list(),
+    });
+  }
+
+  /** 真正跑一条消息；一条任务的状态不会外泄到下一条 */
+  async function runMessage(rec, text) {
     if (rec.title === '新会话') {
       rec.title = String(text).replace(/\s+/g, ' ').trim().slice(0, 22);
-      sessionStore.rename(id, rec.title);
+      sessionStore.rename(rec.id, rec.title);
     }
     rec.busy = true;
-    emit('session:updated', id, { title: rec.title, busy: true });
+    emitQueue(rec);
     try {
       await rec.agent.run(String(text));
       return { ok: true };
     } catch (err) {
-      emit('error', id, { message: err.message });
+      emit('error', rec.id, { message: err.message });
       return { ok: false, error: err.message };
     } finally {
       rec.busy = false;
-      emit('session:updated', id, { title: rec.title, busy: false });
+      emitQueue(rec);
     }
+  }
+
+  /** 当前任务结束后按顺序消费队列；失败不阻断后面的消息 */
+  async function drainQueue(rec) {
+    while (!rec.busy && rec.queue.size() > 0) {
+      const job = rec.queue.shift();
+      emitQueue(rec);
+      await runMessage(rec, job.text);
+    }
+  }
+
+  ipcMain.handle('message:send', async (_e, { id, text }) => {
+    const rec = sessions.get(id);
+    if (!rec) return { ok: false, error: '会话不存在' };
+    const value = String(text || '');
+    if (!value.trim()) return { ok: false, error: '空消息' };
+
+    if (rec.busy) {
+      if (appSettings.busyBehavior !== 'queue') {
+        return { ok: false, error: '这个会话正在运行' };
+      }
+      const queued = rec.queue.enqueue(value);
+      emitQueue(rec);
+      return {
+        ok: true, queued: true, queueId: queued.id,
+        position: queued.position, queue: rec.queue.list(),
+      };
+    }
+
+    const result = await runMessage(rec, value);
+    // 运行期间可能有新消息入队，跑完立刻接着处理
+    await drainQueue(rec);
+    return { ...result, queue: rec.queue.list() };
   });
+
+  ipcMain.handle('message:queue', (_e, id) => {
+    const rec = sessions.get(id);
+    return rec ? rec.queue.list() : [];
+  });
+
+  ipcMain.handle('message:queue-cancel', (_e, { id, queueId }) => {
+    const rec = sessions.get(id);
+    if (!rec) return { ok: false, error: '会话不存在' };
+    const removed = rec.queue.cancel(queueId);
+    if (removed) emitQueue(rec);
+    return { ok: removed, queue: rec.queue.list() };
+  });
+
+  ipcMain.handle('message:queue-clear', (_e, id) => {
+    const rec = sessions.get(id);
+    if (!rec) return { ok: false, error: '会话不存在' };
+    const removed = rec.queue.clear();
+    if (removed) emitQueue(rec);
+    return { ok: true, removed, queue: rec.queue.list() };
+  });
+
   ipcMain.handle('message:abort', (_e, id) => {
     const rec = sessions.get(id);
-    if (rec?.busy) rec.agent.abort();
-    rec?.manager?.abortAll();
-    return { ok: true };
+    if (!rec) return { ok: false, error: '会话不存在' };
+    // 只中止当前这一条；队列保留，用户可以继续取消或清空
+    if (rec.busy) rec.agent.abort();
+    rec.manager?.abortAll();
+    return { ok: true, queued: rec.queue.size() };
   });
 
   ipcMain.handle('subagent:list', (_e, id) => sessions.get(id)?.manager?.list() || []);
@@ -573,6 +642,7 @@ function registerIpc() {
     theme: appSettings.theme || 'starlight',
     icon: appSettings.icon || 'trails',
     showSteps: appSettings.showSteps !== false,
+    busyBehavior: appSettings.busyBehavior === 'notify' ? 'notify' : 'queue',
     caps: {
       secretPaths: appSettings.caps?.secretPaths || 'deny',
       inlineCode: appSettings.caps?.inlineCode || 'deny',
