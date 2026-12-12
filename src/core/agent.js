@@ -40,7 +40,9 @@ const { loadAll, parseFrontmatter } = require('../plugins/loader');
 const mcpPool = require('../plugins/mcp-pool');
 const { applyPermissionMode, setShellEnabled, loadPolicy, PERMISSION_MODES } = require('../security/policy');
 const { resolveSafePath, displayPath } = require('../security/path');
-const { getCaps, setCaps } = require('../security/capabilities');
+const {
+  getCaps, setCaps, classifySensitiveFile, redactContent,
+} = require('../security/capabilities');
 const fs = require('fs');
 const path = require('path');
 const { ProviderStore } = require('../providers/store');
@@ -782,17 +784,25 @@ class Agent extends EventEmitter {
     try { st = fs.statSync(abs); } catch { throw new Error(`文件不存在：${userPath}`); }
     if (!st.isFile()) throw new Error(`不是文件：${userPath}`);
 
+    // 附件同样受敏感文件策略约束：私钥/凭据目录直接拒绝，
+    // .env 等配置脱敏后再给模型，否则显式 @ 一下就把密钥原文送出去了。
+    const kind = classifySensitiveFile(abs);
+    if (kind === 'secret') throw new Error(`该文件受保护，不能作为附件：${userPath}`);
+
     // 单个附件上限 64KB —— 再多就是浪费上下文，模型也读不完
     const limit = Math.min(policy.maxFileBytes || 2 * 1024 * 1024, 64 * 1024);
     const buf = fs.readFileSync(abs);
     const truncated = buf.length > limit;
+    let content = buf.subarray(0, limit).toString('utf-8');
+    if (kind === 'config') content = redactContent(content, abs);
 
     return {
       path: displayPath(abs, policy),
       absPath: abs,
       bytes: buf.length,
       truncated,
-      content: buf.subarray(0, limit).toString('utf-8'),
+      content,
+      ...(kind === 'config' ? { redacted: true } : {}),
     };
   }
 

@@ -42,7 +42,7 @@ function writeSettings(next) {
     fs.writeFileSync(settingsPath(), JSON.stringify(next, null, 2), 'utf-8');
   } catch { /* 设置写不进去不致命 */ }
 }
-let appSettings = { autoApprove: false, theme: 'starlight', icon: 'trails' };
+let appSettings = { autoApprove: false, theme: 'starlight', icon: 'trails', showSteps: true };
 
 // ---------------------------------------------------------------- 图标
 
@@ -423,8 +423,12 @@ function registerIpc() {
     catch (err) { return { ok: false, error: err.message }; }
   });
   ipcMain.handle('provider:use', (_e, { id, providerId }) => {
-    try { sessions.get(id)?.agent.useProvider(providerId); return { ok: true }; }
-    catch (err) { return { ok: false, error: err.message }; }
+    try {
+      // 没有会话时也要记住选择，否则新建会话会退回旧的默认提供商
+      store.setActive(providerId);
+      sessions.get(id)?.agent.useProvider(providerId);
+      return { ok: true };
+    } catch (err) { return { ok: false, error: err.message }; }
   });
 
   ipcMain.handle('provider:list', () => store.list());
@@ -538,6 +542,7 @@ function registerIpc() {
     name: app.getName(),
     electron: process.versions.electron,
     chrome: process.versions.chrome,
+    workspace: process.cwd(),
   }));
 
   // ---------------------------------------------------------- 撤销 / 审批 / 设置
@@ -567,6 +572,7 @@ function registerIpc() {
     autoApprove: !!appSettings.autoApprove,
     theme: appSettings.theme || 'starlight',
     icon: appSettings.icon || 'trails',
+    showSteps: appSettings.showSteps !== false,
     caps: {
       secretPaths: appSettings.caps?.secretPaths || 'deny',
       inlineCode: appSettings.caps?.inlineCode || 'deny',
@@ -574,6 +580,10 @@ function registerIpc() {
     },
   }));
   ipcMain.handle('settings:set', (_e, patch) => {
+    // caps 必须深合并：只改一项时浅合并会把另外两项的持久默认值冲成 undefined
+    if (patch && patch.caps) {
+      patch = { ...patch, caps: { ...(appSettings.caps || {}), ...patch.caps } };
+    }
     appSettings = { ...appSettings, ...patch };
     writeSettings(appSettings);
     // 设置里的敏感能力是"默认档"，立即应用到所有会话（除了已被会话级覆盖的）。

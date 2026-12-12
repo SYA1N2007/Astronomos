@@ -1200,6 +1200,19 @@ async function openSettings() {
   $('settings-mask').hidden = false;
   await loadProviders();
   await refreshSkills();
+  const info = await astro.appInfo().catch(() => null);
+  if (info?.workspace) $('workspace-path').textContent = info.workspace;
+  const s = await astro.getSettings();
+  $('show-steps').checked = s.showSteps !== false;
+  $('auto-approve').checked = !s.autoApprove;
+  const activeCaps = sessions.find((x) => x.id === activeId)?.caps;
+  paintCaps(activeCaps || s.caps);
+  const un = await astro.uninstallInfo().catch(() => null);
+  if (un) {
+    $('uninstall-hint').textContent = un.available
+      ? '调用系统卸载器，保留 ~/.astronomos 里的配置'
+      : '未检测到卸载器；便携版直接删除程序目录即可';
+  }
   const catalog = await astro.providerCatalog();
   $('catalog-select').innerHTML = catalog.map((p) =>
     `<option value="${esc(p.id)}">${esc(p.name)} — ${esc(p.protocol)}</option>`).join('');
@@ -1249,6 +1262,11 @@ function setMsg(text) { $('settings-msg').textContent = text; }
 
 $('open-settings').addEventListener('click', openSettings);
 $('setup-open').addEventListener('click', openSettings);
+// 顶部「添加」不是独立流程：把用户带到下面的自定义表单，避免一个点了没反应的按钮
+$('add-provider').addEventListener('click', () => {
+  $('custom-id').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  $('custom-id').focus();
+});
 $('close-settings').addEventListener('click', () => { $('settings-mask').hidden = true; });
 $('settings-mask').addEventListener('click', (e) => {
   if (e.target === $('settings-mask')) $('settings-mask').hidden = true;
@@ -1294,7 +1312,11 @@ $('add-custom').addEventListener('click', async () => {
   $('custom-id').value = ''; $('custom-url').value = '';
   await loadProviders();
 });
-$('show-steps').addEventListener('change', (e) => { showSteps = e.target.checked; rebuild(); });
+$('show-steps').addEventListener('change', (e) => {
+  showSteps = e.target.checked;
+  rebuild();
+  astro.setSettings({ showSteps });
+});
 
 $('undo-btn').addEventListener('click', async () => {
   const r = await astro.undo(activeId);
@@ -1346,8 +1368,9 @@ for (const k of CAP_KEYS) {
   });
 }
 
-$('caps-btn')?.addEventListener('click', () => {
-  $('settings-mask')?.removeAttribute('hidden');
+$('caps-btn')?.addEventListener('click', async () => {
+  await openSettings();
+  document.querySelector('.modal-tabs .tab[data-tab="general"]')?.click();
   paintCaps(sessions.find((x) => x.id === activeId)?.caps);
 });
 
@@ -1358,7 +1381,12 @@ $('expert-btn')?.addEventListener('click', async () => {
     const r = await astro.setCaps(activeId, {
       secretPaths: 'deny', inlineCode: 'deny', network: 'deny',
     });
-    if (r?.ok) paintCaps(r.caps);
+    if (r?.ok) {
+      const s = sessions.find((x) => x.id === activeId);
+      if (s) s.caps = r.caps;
+      paintCaps(r.caps);
+      updateTopbar();
+    }
     return;
   }
   // 二次确认：明确告知哪些防护会失效
@@ -1376,7 +1404,13 @@ $('expert-btn')?.addEventListener('click', async () => {
   const r = await astro.setCaps(activeId, {
     secretPaths: 'allow', inlineCode: 'allow', network: 'allow',
   });
-  if (r?.ok) paintCaps(r.caps);
+  if (r?.ok) {
+    // 本地 sessions 缓存也要更新，否则再点一次仍按旧状态弹确认，收不回去
+    const s = sessions.find((x) => x.id === activeId);
+    if (s) s.caps = r.caps;
+    paintCaps(r.caps);
+    updateTopbar();
+  }
 });
 
 // ---------------------------------------------------------------- 主题
@@ -1442,7 +1476,8 @@ function renderIconPicker(current) {
 $('uninstall-btn').addEventListener('click', async () => {
   const info = await astro.uninstallInfo();
   if (!info.available) {
-    setMsg(`未检测到卸载器（${info.path}）。如果是免安装便携版，直接删除程序目录即可。`);
+    // 这个按钮在「通用」页，setMsg 写的是「模型提供商」页的隐藏提示，用户看不到
+    UI.toast(`未检测到卸载器（${info.path}）。便携版直接删除程序目录即可。`, 'err');
     return;
   }
   const ok = await UI.confirm({
@@ -1478,6 +1513,9 @@ document.addEventListener('keydown', (e) => {
   paintBrandMark(settings.icon || 'trails');
   renderIconPicker(settings.icon || 'trails');
   $('auto-approve').checked = !settings.autoApprove;
+  showSteps = settings.showSteps !== false;
+  $('show-steps').checked = showSteps;
+  if (info?.workspace) $('workspace-path').textContent = info.workspace;
   paintCaps(settings.caps);
   if (info?.version) {
     $('version-tag').textContent = `v${info.version}`;

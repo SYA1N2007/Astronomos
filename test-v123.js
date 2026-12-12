@@ -113,11 +113,22 @@ test('attachFile 读取内容并给出相对路径', () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('attachFile 拒绝 .env', () => {
+test('attachFile 对 .env 脱敏', () => {
   const root = tmpdir('att2');
-  fs.writeFileSync(path.join(root, '.env'), 'SECRET=1');
+  fs.writeFileSync(path.join(root, '.env'), 'SECRET=1\nPLAIN=ok');
   const a = makeAgent(root);
-  assert.throws(() => a.attachFile('.env'), /受保护/);
+  const f = a.attachFile('.env');
+  assert.strictEqual(f.redacted, true);
+  assert.ok(f.content.includes('SECRET=***'), '值必须打码');
+  assert.ok(!f.content.includes('SECRET=1'), '不能泄露原文');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('attachFile 拒绝凭据文件', () => {
+  const root = tmpdir('att2s');
+  fs.writeFileSync(path.join(root, 'credentials.json'), '{"token":"secret"}');
+  const a = makeAgent(root);
+  assert.throws(() => a.attachFile('credentials.json'), /受保护/);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
