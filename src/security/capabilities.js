@@ -123,10 +123,12 @@ function redactContent(content, absPath) {
     }).join('\n');
   }
 
-  // JSON/YAML/TOML：常见密钥字段名打码
+  // JSON/YAML/TOML：常见密钥字段名打码。
+  // 兼容单行/压缩 JSON（{"password":"x"}）和 TOML 点号键（aws.secret_key=x）。
+  // 宁可把整行剩余部分打掉，也不能让密钥原文漏出去。
   const secretKey = /(pass(word)?|secret|token|api[_-]?key|private[_-]?key|credential|auth)/i;
   return text.split(/\r?\n/).map((line) => {
-    const m = /^(\s*["']?[\w-]+["']?\s*[:=]\s*)(.+?)(,?\s*)$/.exec(line);
+    const m = /^(\s*[{\[,]?\s*["']?[\w.\-]+["']?\s*[:=]\s*)(.+?)([,}\]]?\s*)$/.exec(line);
     if (!m || !secretKey.test(m[1])) return line;
     return m[1] + (m[2].startsWith('"') || m[2].startsWith("'")
       ? m[2][0] + '***' + m[2][0]

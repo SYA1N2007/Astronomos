@@ -28,6 +28,9 @@ const SKILLS_SUBDIR = 'skills';
 function loadToolPlugin(filePath) {
   let mod;
   try {
+    // 插件文件改过之后要能重新加载；require 默认缓存会让代码更新永远不生效。
+    const resolved = require.resolve(filePath);
+    delete require.cache[resolved];
     mod = require(filePath);
   } catch (err) {
     return { error: `加载失败：${err.message}`, file: filePath };
@@ -56,22 +59,12 @@ function loadToolPlugin(filePath) {
     },
   };
 
-  // 如果 schema 已是 { type, function } 格式，直接用
-  // 否则包装成标准格式
-  const normalizedSchema = schema.type === 'function' && schema.function
-    ? schema
-    : {
-        type: 'function',
-        function: {
-          name: mod.name,
-          description: mod.description || schema.description || '',
-          parameters: schema.parameters || schema.function?.parameters || { type: 'object', properties: {}, additionalProperties: false },
-        },
-      };
+  // 不在加载器里二次包装：裸 JSON Schema（{type:'object',properties:{...}}）
+  // 交给 registry.normalizeToolSchema 处理，否则 parameters 会被清空。
 
   return {
     name: mod.name,
-    schema: normalizedSchema,
+    schema: schema,
     execute: mod.execute,
     description: mod.description || '',
   };

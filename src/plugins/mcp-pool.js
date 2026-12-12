@@ -46,9 +46,11 @@ async function acquire(srv) {
     entry = { client, refs: 0, ready: null };
     entry.ready = client.connect();
     entries.set(key, entry);
-    // 连不上就别赖在池里，下次调用重新试
+    // 连不上就别赖在池里，也别把 spawn 出来的子进程留在后台。
+    // 不 close 的话每次重试都会多一个僵死的 server + readline 监听。
     entry.ready.catch(() => {
       if (entries.get(key) === entry) entries.delete(key);
+      client.close().catch(() => {});
     });
   }
 

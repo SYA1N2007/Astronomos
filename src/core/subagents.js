@@ -27,6 +27,7 @@ class SubAgentManager extends EventEmitter {
     this.maxTotal = maxTotal;
     this.seq = 0;
     this.entries = [];
+    this.closed = false;
     // 流式增量每秒可能几十条，面板不需要这么密。按 id 合并后 80ms  flush 一次，
     // 每个子代理都能保住自己的最新状态，不会互相覆盖。
     this._pending = new Map();
@@ -36,6 +37,8 @@ class SubAgentManager extends EventEmitter {
 
   /** 合并高频事件，避免把整条 IPC 通道和侧栏 DOM 刷爆 */
   _emitUpdate(entry) {
+    // closeAll 之后迟到的 thinking/tool:end 不该再重建定时器
+    if (this.closed) return;
     this._pending.set(entry.id, entry);
     if (this._updateTimer) return;
     const wait = Math.max(0, 80 - (Date.now() - this._lastUpdateAt));
@@ -257,6 +260,7 @@ class SubAgentManager extends EventEmitter {
   }
 
   async closeAll() {
+    this.closed = true;
     this.abortAll();
     if (this._updateTimer) {
       clearTimeout(this._updateTimer);

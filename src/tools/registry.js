@@ -64,10 +64,10 @@ const CONTROL_RE = /[\0\r\n]/;
 // 它们会让「按命令位置检查阻止名单」的静态分析失效。
 const SHELL_EVASION_RE = /\$\(|`|<\(|>\(|<</;
 
-/** 按 shell 分隔符拆开，逐段取命令名做阻止名单检查 */
-function blockedInShell(commandLine, blocked) {
-  if (!Array.isArray(blocked) || !blocked.length) return null;
-  for (const seg of String(commandLine).split(/[|&;\n]/)) {
+/** 按 shell 分隔符拆开，逐段取命令名；能力检查也要用这个，不能只看第一段 */
+function shellSegments(commandLine) {
+  const out = [];
+  for (const seg of String(commandLine || '').split(/[|&;\n]/)) {
     const text = seg.trim().replace(/^[("']+/, '');
     if (!text) continue;
     const parts = text.split(/\s+/);
@@ -75,7 +75,15 @@ function blockedInShell(commandLine, blocked) {
     // 跳过 FOO=bar 这类前缀
     while (i < parts.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(parts[i])) i++;
     const first = (parts[i] || '').replace(/^["']|["']$/g, '');
-    const name = path.basename(first).toLowerCase();
+    if (!first) continue;
+    out.push({ name: path.basename(first).toLowerCase(), args: parts.slice(i + 1) });
+  }
+  return out;
+}
+
+function blockedInShell(commandLine, blocked) {
+  if (!Array.isArray(blocked) || !blocked.length) return null;
+  for (const { name } of shellSegments(commandLine)) {
     if (blocked.includes(name)) return name;
   }
   return null;
@@ -572,17 +580,17 @@ class ToolRegistry {
     // 输出上限都保留。注意 shell 能自己 cd 或用绝对路径，所以 shell
     // 模式实际上也放开了文件边界——UI 会常驻警示。
     if (this.policy.allowShell) {
-      // shell 模式下 command 是一整串，按空白拆出命令名再查一遍敏感能力
-      const shellWords = String(command).trim().split(/\s+/).filter(Boolean);
-      const shellCmd = path.basename(shellWords[0] || '').toLowerCase().replace(/\.exe$/, '');
-      const shellArgs = shellWords.slice(1);
-      if (isInlineCode(shellCmd, shellArgs)) {
-        const verdict = await this.checkCap('inlineCode', { command });
-        if (!verdict.allowed) return { ok: false, error: verdict.reason, denied: true };
-      }
-      if (isNetworkTool(shellCmd, shellArgs)) {
-        const verdict = await this.checkCap('network', { command });
-        if (!verdict.allowed) return { ok: false, error: verdict.reason, denied: true };
+      // 一条命令串里可以有 echo ok; curl ... ——只查第一段会被分号绕过。
+      // 逐段取命令名查能力，任何一段要外发/内联执行都必须过对应的授权。
+      for (const seg of shellSegments(command)) {
+        if (isInlineCode(seg.name, seg.args)) {
+          const verdict = await this.checkCap('inlineCode', { command });
+          if (!verdict.allowed) return { ok: false, error: verdict.reason, denied: true };
+        }
+        if (isNetworkTool(seg.name, seg.args)) {
+          const verdict = await this.checkCap('network', { command });
+          if (!verdict.allowed) return { ok: false, error: verdict.reason, denied: true };
+        }
       }
       if (SHELL_EVASION_RE.test(command)) {
         return {

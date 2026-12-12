@@ -239,6 +239,7 @@ class Agent extends EventEmitter {
     this.skills = [];
     this.pluginErrors = [];
     this.pluginToolNames = [];
+    this.toolPluginNames = [];
     this.mcpKeys = [];
     this._loadPlugins();
     // MCP is async; fire and forget. Tools register when ready.
@@ -326,6 +327,24 @@ class Agent extends EventEmitter {
   _reloadSkills() {
     const result = loadAll(this.tools.policy.workspaceRoot);
     this.skills = result.skills;
+
+    // 顺手重扫工具插件：loader 已清 require 缓存，这里替换掉旧的执行函数，
+    // 否则改完插件代码只有重启才生效。
+    const replaced = new Set(this.toolPluginNames);
+    for (const name of replaced) this.tools.unregisterTool(name);
+    this.toolPluginNames = [];
+    // 只摘掉旧的插件工具；MCP 工具仍在 pluginToolNames 里给设置面板展示
+    this.pluginToolNames = this.pluginToolNames.filter((n) => !replaced.has(n));
+    for (const tool of result.tools) {
+      if (this.tools.hasTool(tool.name)) {
+        this.pluginErrors.push(`插件工具 ${tool.name} 与已有工具重名，已跳过`);
+        continue;
+      }
+      this.tools.registerTool(tool.name, tool.execute, tool.schema);
+      this.toolPluginNames.push(tool.name);
+      this.pluginToolNames.push(tool.name);
+    }
+
     // 清掉已经不存在的激活项
     const names = new Set(this.skills.map((s) => s.name));
     for (const n of Array.from(this.activeSkills)) {
@@ -378,6 +397,7 @@ class Agent extends EventEmitter {
         }
         this.tools.registerTool(tool.name, tool.execute, tool.schema);
         this.pluginToolNames.push(tool.name);
+        this.toolPluginNames.push(tool.name);
         this.emit('info', { text: `插件工具已加载：${tool.name}` });
       } catch (err) {
         this.pluginErrors.push(`工具 ${tool.name} 注册失败：${err.message}`);
@@ -542,9 +562,21 @@ class Agent extends EventEmitter {
     });
     dropped += history.length - clean.length;
 
-    this.history = clean;
-    this.toolSeq = clean.filter((m) => m.role === 'tool').length;
-    return { restored: clean.length, dropped };
+    // 反向校验丢掉 assistant 后，它前面留下的 tool 结果就成了孤儿。
+    // 正向校验时那些 toolCallId 还算"见过"，所以没被丢；不补这一刀，
+    // 原生 API 仍会因为 tool 消息没有对应 tool_calls 而 400。
+    const finalAnswered = new Set();
+    for (const m of clean) {
+      if (m.role === 'assistant' && Array.isArray(m.toolCalls)) {
+        for (const tc of m.toolCalls) if (tc?.id) finalAnswered.add(tc.id);
+      }
+    }
+    const finalHistory = clean.filter((m) => m.role !== 'tool' || finalAnswered.has(m.toolCallId));
+    dropped += clean.length - finalHistory.length;
+
+    this.history = finalHistory;
+    this.toolSeq = finalHistory.filter((m) => m.role === 'tool').length;
+    return { restored: finalHistory.length, dropped };
   }
 
   /**
@@ -1047,16 +1079,15 @@ class Agent extends EventEmitter {
           if (text.trim()) this.emit('thinking', { text });
           this.emit('tools:batch', { count: calls.length, ids });
 
+          // 白名单不能只用来过滤 schema：中转站可以伪造 tool_calls，
+          // 真正执行前必须再拦一次，否则技能声明的限制形同虚设。
+          const whitelist = this._toolWhitelist();
           const outcomes = await Promise.all(calls.map(async (call, i) => {
             const id = ids[i];
             this.emit('tool:start', { id, name: call.name, args: call.arguments, index: i });
 
             const started = Date.now();
-            const toolResult = await this.tools.execute(
-              call.name,
-              call.arguments,
-              { signal, turn: this._turn },
-            );
+            const toolResult = await this._executeToolCall(call, { signal, turn: this._turn }, whitelist);
             const duration = Date.now() - started;
 
             this.emit('tool:end', {
@@ -1134,26 +1165,41 @@ class Agent extends EventEmitter {
    * If any active skill declares a tools list, only those tools are available.
    * Union of all active skills' whitelists is used.
    */
-  _getAllowedToolSchemas() {
-    const allSchemas = this.tools.getToolSchemas();
-    const activeWithWhitelist = this.skills.filter(
+  _toolWhitelist() {
+    const active = this.skills.filter(
       (s) => this.activeSkills.has(s.name) && s.tools && s.tools.length > 0
     );
+    if (active.length === 0) return { restricted: false, names: new Set() };
+    const names = new Set();
+    for (const skill of active) {
+      for (const t of skill.tools) names.add(t);
+    }
+    return { restricted: true, names };
+  }
 
-    if (activeWithWhitelist.length === 0) return allSchemas;
-
-    // Union of all active skills' tool whitelists.
+  _getAllowedToolSchemas() {
+    const allSchemas = this.tools.getToolSchemas();
+    const whitelist = this._toolWhitelist();
     // 白名单写了不存在的工具时返回空数组，而不是悄悄退回「全部工具」——
     // 否则声明了限制却拿到全部权限，比不写白名单更危险。
-    const allowed = new Set();
-    for (const skill of activeWithWhitelist) {
-      for (const t of skill.tools) allowed.add(t);
-    }
-    return allSchemas.filter((s) => allowed.has(s.function.name));
+    if (!whitelist.restricted) return allSchemas;
+    return allSchemas.filter((s) => whitelist.names.has(s.function.name));
   }
 
   _getFilteredToolSchemas() {
     return this.nativeTools ? this._getAllowedToolSchemas() : undefined;
+  }
+
+  /** 执行前再过一次技能白名单：schema 过滤挡不住伪造的 tool_calls */
+  async _executeToolCall(call, ctx, whitelist = this._toolWhitelist()) {
+    if (whitelist.restricted && !whitelist.names.has(call.name)) {
+      return {
+        ok: false,
+        denied: true,
+        error: `工具 ${call.name} 不在当前技能的白名单内`,
+      };
+    }
+    return this.tools.execute(call.name, call.arguments, ctx);
   }
 
   async _callLLM({ messages, router, onText, onReasoning }) {

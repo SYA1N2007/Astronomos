@@ -637,22 +637,27 @@ function paintMode(s) {
     : '敏感能力默认全部拒绝。点此到设置里查看。';
 }
 
-function refreshQueue() {
-  const banner = $('queue-banner');
-  if (!banner) return;
-  const s = sessions.find((x) => x.id === activeId);
+function refreshQueue(id = activeId) {
+  const s = sessions.find((x) => x.id === id);
   const q = s?.queue || [];
-  banner.hidden = q.length === 0;
-  $('queue-count').textContent = `⏳ 排队中 ${q.length} 条`;
-  // 已经出队的消息要摘掉「排队中」标记，否则会一直挂着
+  // 每个会话都要清自己的标记，否则切回来才处理会短暂挂着旧的「排队中」
   const ids = new Set(q.map((x) => x.id));
   let changed = false;
-  for (const item of buf(activeId)) {
+  for (const item of buf(id)) {
     if (!item.queueId) continue;
     const queued = ids.has(item.queueId);
     if (item.queued !== queued) { item.queued = queued; changed = true; }
   }
-  if (changed && s?.id === activeId) rebuild();
+  if (id !== activeId) {
+    if (changed) renderSessions();
+    return;
+  }
+  const banner = $('queue-banner');
+  if (banner) {
+    banner.hidden = q.length === 0;
+    $('queue-count').textContent = `⏳ 排队中 ${q.length} 条`;
+  }
+  if (changed) rebuild();
 }
 
 function updateTopbar() {
@@ -967,7 +972,7 @@ astro.onEvent(({ type, sessionId, payload }) => {
       if (s) Object.assign(s, payload);
       if (isActive) updateTopbar();
       renderSessions();
-      refreshQueue();
+      refreshQueue(sid);
       break;
     }
     case 'caps': {
@@ -1401,7 +1406,9 @@ $('queue-clear').addEventListener('click', async () => {
 $('abort-btn').addEventListener('click', async () => {
   const r = await astro.abort(activeId);
   if (!r?.ok) return UI.toast(r?.error || '中止失败', 'err');
-  UI.toast(r.queued ? `已中止当前任务，队列保留 ${r.queued} 条` : '已中止当前任务', 'info');
+  UI.toast(r.queued
+    ? `已中止当前任务，队列中的 ${r.queued} 条将继续执行`
+    : '已中止当前任务', 'info');
 });
 
 $('undo-btn').addEventListener('click', async () => {
@@ -1447,8 +1454,11 @@ for (const k of CAP_KEYS) {
     // 写到设置 = 持久默认；同时应用到所有会话
     const r = await astro.setSettings({ caps: { [k]: e.target.value } });
     if (r?.ok) {
+      // 会话可能被显式覆盖（专家模式），实际值以主进程为准
+      const fresh = (await astro.sessionList()).find((x) => x.id === activeId);
       const s = sessions.find((x) => x.id === activeId);
-      if (s) s.caps = { ...(s.caps || {}), [k]: e.target.value };
+      if (s && fresh) s.caps = fresh.caps;
+      paintCaps(s?.caps || r.settings?.caps);
       updateTopbar();
     }
   });

@@ -176,7 +176,8 @@ function bind(sessionId, agent) {
   };
   for (const type of [
     'assistant:start', 'assistant:delta', 'assistant:end', 'assistant:rewrite',
-    'thinking', 'tools:batch', 'tool:start', 'tool:end',
+    'thinking', 'reasoning:delta', 'reasoning:end', 'reasoning:rewrite',
+    'tools:batch', 'tool:start', 'tool:end',
     'permission', 'shellmode', 'caps', 'modelchange', 'info', 'error', 'retry',
     'context', 'compaction',
   ]) {
@@ -301,6 +302,7 @@ function bootSession(entry) {
     title: entry.title,
     busy: false,
     queue: new MessageQueue(),
+    sessionCapsOverride: false,
     restored: restored.restored,
   });
   bind(entry.id, agent);
@@ -360,6 +362,9 @@ function registerIpc() {
     rec.manager?.removeAllListeners();
     rec.manager?.abortAll();
     rec.manager?.closeAll().catch(() => {});
+    // bind() 在 agent 上挂了十几个转发监听；不解绑的话中止/迟到事件
+    // 仍会发到已删除的 sessionId，渲染层会重建孤儿 buffer。
+    rec.agent.removeAllListeners();
     rec.agent.closeMCP?.().catch(() => {});
     sessions.delete(id);
     sessionStore.remove(id);
@@ -583,9 +588,12 @@ function registerIpc() {
   // 会话级敏感能力：不写盘，关掉会话就没了。
   ipcMain.handle('agent:caps', (_e, { id, caps }) => {
     try {
-      const agent = sessions.get(id)?.agent;
-      if (!agent) return { ok: false, error: '会话不存在' };
-      return { ok: true, caps: agent.setCaps(caps || {}) };
+      const rec = sessions.get(id);
+      if (!rec) return { ok: false, error: '会话不存在' };
+      const result = rec.agent.setCaps(caps || {});
+      // 会话级显式覆盖：之后改全局默认不能把专家模式冲掉
+      rec.sessionCapsOverride = true;
+      return { ok: true, caps: result };
     } catch (err) { return { ok: false, error: err.message }; }
   });
 
@@ -644,9 +652,11 @@ function registerIpc() {
     }
     appSettings = { ...appSettings, ...patch };
     writeSettings(appSettings);
-    // 设置里的敏感能力是"默认档"，立即应用到所有会话（除了已被会话级覆盖的）。
+    // 设置里的敏感能力是"默认档"，只应用到没有会话级覆盖的会话。
     if (patch && patch.caps) {
-      for (const s of sessions.values()) s.agent.setCaps(patch.caps);
+      for (const s of sessions.values()) {
+        if (!s.sessionCapsOverride) s.agent.setCaps(patch.caps);
+      }
     }
     if (patch && patch.theme) {
       applyNativeTheme(patch.theme);
