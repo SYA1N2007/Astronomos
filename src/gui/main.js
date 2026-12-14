@@ -11,7 +11,7 @@ const { app, BrowserWindow, ipcMain, shell, dialog, nativeTheme, Menu, screen, n
 
 const { Agent } = require('../core/agent');
 const { MessageQueue } = require('../core/message-queue');
-const { SubAgentManager } = require('../core/subagents');
+const { SubAgentManager, seedHistory } = require('../core/subagents');
 const { ProviderStore } = require('../providers/store');
 const { CATALOG } = require('../providers/catalog');
 const { GuiSessionStore } = require('./session-store');
@@ -245,7 +245,7 @@ function makeToolApprovalGuard(sessionId, title) {
  * 它继承父会话的工作区、权限、shell、provider 和 model，
  * 但有自己的 history / memoryDir / 快照 sessionId，所以撤销不会串到父会话。
  */
-function makeSubAgent(parentId, childId, task) {
+function makeSubAgent(parentId, childId, task, opts = {}) {
   const parent = sessions.get(parentId)?.agent;
   const memDir = path.join(userData(), 'data', 'subagents', `${parentId}-${childId}`);
   fs.mkdirSync(memDir, { recursive: true });
@@ -270,6 +270,9 @@ function makeSubAgent(parentId, childId, task) {
     agent.setCapGuard((req) => confirmCap(req));
     const info = parent.getModelInfo();
     try { agent.useProvider(info.providerId); agent.useModel(info.model); } catch { /* 用默认模型 */ }
+    if (opts.seedFromParent) {
+      agent.history.push(...seedHistory(parent.history));
+    }
   }
 
   // 写入审批沿用父会话的设置，弹窗也挂在父会话上（子代理没有自己的窗口）
@@ -316,12 +319,23 @@ function bootSession(entry) {
   // 所以父 Agent 调用 spawn_agent 时落进的就是本会话的池子。
   const manager = new SubAgentManager({
     sessionId: entry.id,
-    factory: ({ id, task }) => makeSubAgent(entry.id, id, task),
+    factory: ({ id, task, seedFromParent }) => makeSubAgent(entry.id, id, task, { seedFromParent }),
     maxConcurrent: 4,
     maxTotal: 24,
   });
   agent.tools.registerTool('spawn_agent', (params, ctx) =>
     manager.spawn(params, ctx?.signal, ctx?.turn));
+  // 模型也能查看、追加、打断子任务；面板和工具看到的是同一份状态。
+  agent.tools.registerTool('list_subagents', async () => ({
+    ok: true,
+    agents: manager.listForModel(),
+  }));
+  agent.tools.registerTool('message_subagent', async (p) =>
+    manager.message(p?.id, p?.message));
+  agent.tools.registerTool('interrupt_subagent', async (p) => {
+    const ok = manager.abort(p?.id);
+    return { ok, error: ok ? undefined : '子代理不存在或已经结束' };
+  });
   bindSubagents(entry.id, manager);
 
   sessions.set(entry.id, {

@@ -153,8 +153,56 @@ const TOOL_SCHEMAS = [
             type: 'string',
             description: 'Short label shown in the sub-agent panel, e.g. "审查鉴权模块". Defaults to a truncated task.',
           },
+          seedFromParent: {
+            type: 'boolean',
+            description: 'Seed the child with a compact copy of this session\'s user/assistant history before running the task. Use when the task depends on prior conversation.',
+          },
         },
         required: ['task'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_subagents',
+      description: 'List sub-agents created in this session with their id, label, status and latest progress. Use before message/interrupt when you do not know the id.',
+      parameters: {
+        type: 'object',
+        properties: {},
+        required: [],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'message_subagent',
+      description: 'Send a follow-up message to an existing sub-agent. If it is still running the message is queued for its next turn; if it has finished the agent continues with a new turn. Returns {ok, id, status, queued}.',
+      parameters: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: 'Sub-agent id from list_subagents.' },
+          message: { type: 'string', description: 'Follow-up instruction for the child agent.' },
+        },
+        required: ['id', 'message'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'interrupt_subagent',
+      description: 'Interrupt a running sub-agent. Cancellation is cooperative: queued follow-ups are not dropped.',
+      parameters: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: 'Sub-agent id from list_subagents.' },
+        },
+        required: ['id'],
         additionalProperties: false,
       },
     },

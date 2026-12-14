@@ -72,6 +72,10 @@ Shortcuts: `Ctrl+N` new session · `Ctrl+K` search sessions · `Ctrl+,` settings
 
 The main agent can delegate independent subtasks with the `spawn_agent` tool. It inherits the parent session's workspace, permission mode, shell mode, provider and model, but gets its own history, memory directory and snapshot scope — so its writes are undoable separately and it cannot spawn further agents.
 
+Pass `seedFromParent: true` to `spawn_agent` when the task depends on earlier conversation; the child gets a compact text-only copy of the last 40 user/assistant messages, not the raw tool log.
+
+The parent agent also has `list_subagents`, `message_subagent` and `interrupt_subagent`. A follow-up message queues while the child is running and starts a fresh turn once it finishes; interrupting affects only the current turn.
+
 Up to four sub-agents run concurrently per session; older completed ones are retired after 24. A child is cancelled automatically when its parent session is aborted or closed.
 
 Click **子代理** in the top bar to open the panel. It lists the tasks, live status, tool steps, elapsed time and final result for the **current conversation only** — switching sessions switches the panel. Each sidebar session also carries a sub-agent count.

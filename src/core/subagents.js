@@ -17,6 +17,7 @@
  *   'done'    { ...summary }
  */
 const { EventEmitter } = require('events');
+const { MessageQueue } = require('./message-queue');
 
 class SubAgentManager extends EventEmitter {
   constructor({ sessionId, factory, maxConcurrent = 4, maxTotal = 24 } = {}) {
@@ -130,6 +131,94 @@ class SubAgentManager extends EventEmitter {
     });
   }
 
+  /** run() 正常返回不等于成功：取消和迭代上限也要如实记下来 */
+  _applyResult(entry, result, err) {
+    if (err) {
+      entry.error = String(err?.message || err);
+      entry.status = entry.error === 'aborted' ? 'aborted' : 'error';
+      return;
+    }
+    entry.result = String(result?.text || '').trim();
+    const reason = result?.reason || 'completed';
+    if (reason === 'aborted' || entry.abortRequested) {
+      entry.status = 'aborted';
+    } else if (reason === 'error') {
+      entry.status = 'error';
+      if (!entry.error) entry.error = '子代理执行出错';
+    } else if (reason === 'max_iterations') {
+      entry.status = 'error';
+      if (!entry.error) entry.error = '达到最大迭代次数，任务可能未完成';
+    } else {
+      entry.status = 'done';
+    }
+  }
+
+  /** 一条子代理任务结束：发事件，然后按顺序消费排队的后续消息 */
+  async _finishTurn(entry) {
+    entry.endedAt = Date.now();
+    entry.running = false;
+    this._pending.delete(entry.id);
+    this.emit('done', this.summary(entry));
+    await this._drain(entry);
+  }
+
+  async _drain(entry) {
+    if (this.closed) return;
+    while (!entry.running && entry.queue.size() > 0) {
+      const job = entry.queue.shift();
+      await this._followUpTurn(entry, job.text);
+    }
+  }
+
+  /** 给已经存在的子代理追加一轮；运行中的请求会先排队 */
+  async _followUpTurn(entry, text) {
+    if (!entry.agent) return;
+    entry.running = true;
+    entry.status = 'running';
+    entry.startedAt = Date.now();
+    entry.endedAt = null;
+    entry.result = '';
+    entry.error = '';
+    entry.abortRequested = false;
+    this._emitUpdate(entry);
+    try {
+      const result = await entry.agent.run(text);
+      this._applyResult(entry, result);
+    } catch (err) {
+      this._applyResult(entry, null, err);
+    } finally {
+      await this._finishTurn(entry);
+    }
+  }
+
+  /**
+   * 给子代理发后续消息。
+   * @returns {{ok:boolean,id:string,queued:boolean,status:string,error?:string}}
+   */
+  message(id, text) {
+    const entry = this.get(id);
+    if (!entry || !entry.agent) return { ok: false, error: '子代理不存在' };
+    const value = String(text || '').trim();
+    if (!value) return { ok: false, error: '消息不能为空' };
+    if (entry.running || entry.status === 'running') {
+      const q = entry.queue.enqueue(value);
+      this._emitUpdate(entry);
+      return { ok: true, id, queued: true, position: q.position, status: 'running' };
+    }
+    this._followUpTurn(entry, value).catch(() => {});
+    return { ok: true, id, queued: false, status: 'running' };
+  }
+
+  listForModel() {
+    return this.entries.map((e) => ({
+      id: e.id,
+      label: e.label,
+      status: e.status,
+      progress: e.progress || '',
+      queued: e.queue.size(),
+    }));
+  }
+
   /**
    * 派一个子任务。
    * @param {{task:string, label?:string}} params
@@ -172,6 +261,8 @@ class SubAgentManager extends EventEmitter {
       error: '',
       steps: [],
       progress: '',
+      queue: new MessageQueue(),
+      running: true,
       agent: null,
       // 轮次信息来自父 Agent 当前这条用户消息；没有就留空，
       // 界面会退化为按日期分组（兼容旧会话和测试里的直接调用）。
@@ -192,38 +283,24 @@ class SubAgentManager extends EventEmitter {
 
     try {
       // factory 由 main.js 注入，负责按父会话的配置造一个子 Agent
-      const agent = await this.factory({ sessionId: `${this.sessionId}:sub-${id}`, id, task });
+      const agent = await this.factory({
+        sessionId: `${this.sessionId}:sub-${id}`,
+        id,
+        task,
+        seedFromParent: !!params.seedFromParent,
+      });
       entry.agent = agent;
       // factory 还没返回时就收到取消请求的情况
       if (parentSignal?.aborted || entry.abortRequested) agent.abort();
       this._bind(entry, agent);
 
       const result = await agent.run(task);
-      entry.result = String(result?.text || '').trim();
-      // run() 正常 return 不等于成功：取消和跑到迭代上限也是正常返回的。
-      // 早期版本一律记成 done，父 Agent 会拿到空结果还以为子任务成功了。
-      const reason = result?.reason || 'completed';
-      if (reason === 'aborted' || entry.abortRequested) {
-        entry.status = 'aborted';
-      } else if (reason === 'error') {
-        entry.status = 'error';
-        if (!entry.error) entry.error = '子代理执行出错';
-      } else if (reason === 'max_iterations') {
-        entry.status = 'error';
-        if (!entry.error) entry.error = '达到最大迭代次数，任务可能未完成';
-      } else {
-        entry.status = 'done';
-      }
+      this._applyResult(entry, result);
     } catch (err) {
-      entry.error = String(err?.message || err);
-      entry.status = entry.error === 'aborted' ? 'aborted' : 'error';
+      this._applyResult(entry, null, err);
     } finally {
-      entry.endedAt = Date.now();
       parentSignal?.removeEventListener?.('abort', onParentAbort);
-      // 这条的最终状态由 done 事件带出去；只把它从待发队列里摘掉。
-      // 别清空整个队列——并发的其他子代理还有自己的增量在里面。
-      this._pending.delete(entry.id);
-      this.emit('done', this.summary(entry));
+      await this._finishTurn(entry);
     }
 
     return {
@@ -280,4 +357,15 @@ function compactArgs(args) {
   return String(v).slice(0, 60);
 }
 
-module.exports = { SubAgentManager };
+/** 给 history-seeded 子代理用的紧凑副本：只要文本对话，去掉工具噪音 */
+function seedHistory(history, limit = 40) {
+  return (Array.isArray(history) ? history : [])
+    .filter((m) => m
+      && (m.role === 'user' || m.role === 'assistant')
+      && typeof m.content === 'string'
+      && m.content.trim())
+    .slice(-limit)
+    .map((m) => ({ role: m.role, content: String(m.content).slice(0, 8000) }));
+}
+
+module.exports = { SubAgentManager, seedHistory };
