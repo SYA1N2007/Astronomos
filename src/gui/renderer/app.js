@@ -755,8 +755,13 @@ function showApproval(p) {
     return;
   }
   pendingApproval = p.id;
-  $('approval-path').textContent = `${p.tool === 'write_file' ? '整文件写入' : '片段修改'} → ${p.path}`;
-  const conflict = p.conflict;
+  const isTool = p.kind === 'tool';
+  $('approval-title').textContent = isTool ? '确认执行工具' : '确认写入';
+  $('approval-allow').textContent = isTool ? '允许执行' : '允许写入';
+  $('approval-path').textContent = isTool
+    ? `${p.tool} · 工具参数（仅本次生效）`
+    : `${p.tool === 'write_file' ? '整文件写入' : '片段修改'} → ${p.path}`;
+  const conflict = isTool ? null : p.conflict;
   $('approval-conflict').hidden = !conflict;
   if (conflict) {
     $('approval-conflict').textContent =

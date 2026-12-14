@@ -215,6 +215,31 @@ function makeWriteGuard(sessionId, title) {
   };
 }
 
+/** 任意工具的「允许一次」审批；复用写入审批的弹窗队列，不另起一套 UI。 */
+function makeToolApprovalGuard(sessionId, title) {
+  return async (req) => {
+    if (appSettings.autoApprove) return true;
+    if (!win || win.isDestroyed()) return true;
+    const id = ++approvalSeq;
+    return await new Promise((resolve) => {
+      pendingApprovals.set(id, resolve);
+      emit('approval:request', sessionId, {
+        id,
+        title,
+        kind: 'tool',
+        tool: req.tool,
+        path: `${req.tool} · 工具执行`,
+        diff: {
+          text: JSON.stringify(req.args || {}, null, 2).slice(0, 4000),
+        },
+      });
+      setTimeout(() => {
+        if (pendingApprovals.delete(id)) resolve(false);
+      }, 5 * 60 * 1000);
+    });
+  };
+}
+
 /**
  * 给某个会话造一个子 Agent。子代理不递归：新 Agent 上没有注册 spawn_agent。
  * 它继承父会话的工作区、权限、shell、provider 和 model，
@@ -233,6 +258,7 @@ function makeSubAgent(parentId, childId, task) {
       enableNativeTools: true,
       maxContextTokens: 16000,
       sessionId: `${parentId}:sub-${childId}`,
+      approvalTools: ['exec_command'],
     },
   });
 
@@ -249,6 +275,7 @@ function makeSubAgent(parentId, childId, task) {
   // 写入审批沿用父会话的设置，弹窗也挂在父会话上（子代理没有自己的窗口）
   const childTitle = `子代理 ${childId} · ${String(task).replace(/\s+/g, ' ').slice(0, 20)}`;
   agent.setWriteGuard(makeWriteGuard(parentId, childTitle));
+  agent.setApprovalGuard(makeToolApprovalGuard(parentId, childTitle));
 
   return agent;
 }
@@ -272,10 +299,12 @@ function bootSession(entry) {
       workspaceRoot: process.cwd(),
       enableNativeTools: true,
       maxContextTokens: 32000,
+      approvalTools: ['exec_command'],
     },
   });
   // 写盘前确认：默认开启，可在设置里关掉（关掉后仍会留快照，/undo 依然可用）
   agent.setWriteGuard(makeWriteGuard(entry.id, entry.title));
+  agent.setApprovalGuard(makeToolApprovalGuard(entry.id, entry.title));
 
   // 敏感能力：默认取设置里的值（用户主动配置），会话级覆盖；ask 档走原生确认框。
   agent.setCaps(appSettings.caps || {});

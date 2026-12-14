@@ -192,6 +192,8 @@ class ToolRegistry {
     // 写盘前快照（撤销用）与可选的人工审批钩子
     this.snapshots = options.snapshots || null;
     this.guard = options.guard || null;
+    // 通用工具审批钩子：策略里点名的工具在执行前问一次，不依赖写文件的 diff 流程。
+    this.approvalGuard = options.approvalGuard || null;
     // 同一轮里的工具是 Promise.all 并行跑的。两个写工具瞄准同一个文件时，
     // 如果各自读一遍 before 再写，后写的会覆盖前一个的改动。
     // 按绝对路径串行化「读-改-写」，不同文件仍然并行。
@@ -205,6 +207,7 @@ class ToolRegistry {
   setSnapshots(store) { this.snapshots = store; }
   setGuard(fn) { this.guard = fn; }
   setCapGuard(fn) { this.capGuard = fn; }
+  setApprovalGuard(fn) { this.approvalGuard = fn; }
 
   /**
    * 检查一项敏感能力是否可用。
@@ -351,6 +354,21 @@ class ToolRegistry {
     const fn = this.tools.get(name);
     if (!fn) return { ok: false, error: `Tool not found: ${name}` };
     const p = params || {};
+
+    // 需要一次性确认的工具（默认由 GUI 配置），没注入审批钩子时一律拒绝，
+    // 不能因为"没弹窗"就当成用户同意。
+    const approvalTools = this.policy.approvalTools || [];
+    if (approvalTools.includes(name)) {
+      if (!this.approvalGuard) {
+        return { ok: false, denied: true, error: `工具 ${name} 需要审批，但当前界面不支持` };
+      }
+      let approved;
+      try { approved = await this.approvalGuard({ tool: name, args: p }); }
+      catch (err) { return this._toolError(err); }
+      if (!approved) {
+        return { ok: false, denied: true, error: `用户拒绝了这次 ${name} 执行` };
+      }
+    }
 
     // 写工具按目标文件排队；路径无效时让工具自己报错，这里不拦
     let key = null;

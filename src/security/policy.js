@@ -98,6 +98,8 @@ function loadPolicy(overrides = {}) {
     allowedCommands: envList('AGENT_ALLOW_COMMANDS', DEFAULT_ALLOWED_COMMANDS),
     blockedCommands: envList('AGENT_BLOCK_COMMANDS', DEFAULT_BLOCKED_COMMANDS),
     deniedPaths: envList('AGENT_DENIED_PATHS', DEFAULT_DENIED_PATHS),
+    // 需要一次性确认的工具。默认空：CLI 没有审批通道，不能一上来就拒绝所有命令。
+    approvalTools: envList('AGENT_APPROVAL_TOOLS', []),
 
     maxFileBytes: envNumber('AGENT_MAX_FILE_BYTES', 2 * 1024 * 1024),
     maxOutputChars: envNumber('AGENT_MAX_OUTPUT_CHARS', 20000),

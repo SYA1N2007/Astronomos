@@ -210,9 +210,10 @@ class Agent extends EventEmitter {
     this.memory = new MemoryManager(this.config.memoryDir || './data');
     // 沙箱根必须和插件目录用同一个 workspaceRoot，否则 config 里指定了
     // 工作区、工具却还在 cwd 里读写——两边会静默不一致。
-    const policy = loadPolicy(
-      this.config.workspaceRoot ? { workspaceRoot: path.resolve(this.config.workspaceRoot) } : {},
-    );
+    const policy = loadPolicy({
+      ...(this.config.workspaceRoot ? { workspaceRoot: path.resolve(this.config.workspaceRoot) } : {}),
+      ...(Array.isArray(this.config.approvalTools) ? { approvalTools: this.config.approvalTools } : {}),
+    });
     // 每个会话一份快照栈，撤销只影响自己改过的文件
     this.snapshots = new SnapshotStore({
       root: policy.workspaceRoot,
@@ -741,6 +742,10 @@ class Agent extends EventEmitter {
     this.tools.setGuard(fn || null);
   }
 
+  setApprovalGuard(fn) {
+    this.tools.setApprovalGuard(fn || null);
+  }
+
   getModelInfo() {
     const c = this.connection();
     return {
@@ -991,6 +996,10 @@ class Agent extends EventEmitter {
         this.emit('iteration', { n: iteration, max: maxIter });
         this.emit('assistant:start');
 
+        // 本轮对外声明的工具集合要在发请求前冻结：
+        // 运行中才注册进来的 MCP / 插件工具不能被调用，模型看到什么就能用什么。
+        const stepTools = new Set(this._getAllowedToolSchemas().map((s) => s.function.name));
+
         let fullText = '';
         // 思考链单独走一条流，不进 StreamRouter（它不是正文，也不参与工具协议解析）
         let fullReasoning = '';
@@ -1087,7 +1096,9 @@ class Agent extends EventEmitter {
             this.emit('tool:start', { id, name: call.name, args: call.arguments, index: i });
 
             const started = Date.now();
-            const toolResult = await this._executeToolCall(call, { signal, turn: this._turn }, whitelist);
+            const toolResult = await this._executeToolCall(
+              call, { signal, turn: this._turn }, whitelist, stepTools,
+            );
             const duration = Date.now() - started;
 
             this.emit('tool:end', {
@@ -1191,7 +1202,14 @@ class Agent extends EventEmitter {
   }
 
   /** 执行前再过一次技能白名单：schema 过滤挡不住伪造的 tool_calls */
-  async _executeToolCall(call, ctx, whitelist = this._toolWhitelist()) {
+  async _executeToolCall(call, ctx, whitelist = this._toolWhitelist(), stepTools = null) {
+    if (stepTools && !stepTools.has(call.name)) {
+      return {
+        ok: false,
+        denied: true,
+        error: `工具 ${call.name} 不是本轮开始时声明的工具；下一轮再试`,
+      };
+    }
     if (whitelist.restricted && !whitelist.names.has(call.name)) {
       return {
         ok: false,
