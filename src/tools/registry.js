@@ -20,6 +20,7 @@ const { spawn } = require('child_process');
 const { unifiedDiff } = require('../safety/snapshots');
 
 const { loadPolicy } = require('../security/policy');
+const { validateOutput } = require('./output-schema');
 const {
   CAP_LABELS, classifySensitiveFile, redactContent, isInlineCode, isNetworkTool,
   getCaps, audit,
@@ -189,6 +190,7 @@ class ToolRegistry {
     this.policy = policy || loadPolicy();
     this.tools = new Map();
     this.schemas = new Map();
+    this.outputs = new Map();
     // 写盘前快照（撤销用）与可选的人工审批钩子
     this.snapshots = options.snapshots || null;
     this.guard = options.guard || null;
@@ -296,12 +298,25 @@ class ToolRegistry {
   }
 
   _registerDefaults() {
-    this.registerTool('read_file', this._readFile.bind(this));
-    this.registerTool('edit_file', this._editFile.bind(this));
-    this.registerTool('write_file', this._writeFile.bind(this));
-    this.registerTool('list_dir', this._listDir.bind(this));
-    this.registerTool('exec_command', this._execCommand.bind(this));
-    this.registerTool('search_code', this._searchCode.bind(this));
+    // 所有内置工具至少承诺返回一个对象且带 ok；其余字段保持开放，
+    // 避免为了严格 schema 把现有工具返回结构全改一遍。
+    const baseOutput = {
+      type: 'object',
+      properties: { ok: { type: 'boolean' } },
+      required: ['ok'],
+      additionalProperties: true,
+    };
+    const builtins = {
+      read_file: this._readFile.bind(this),
+      edit_file: this._editFile.bind(this),
+      write_file: this._writeFile.bind(this),
+      list_dir: this._listDir.bind(this),
+      exec_command: this._execCommand.bind(this),
+      search_code: this._searchCode.bind(this),
+    };
+    for (const [name, fn] of Object.entries(builtins)) {
+      this.registerTool(name, fn, undefined, baseOutput);
+    }
   }
 
   /**
@@ -311,8 +326,10 @@ class ToolRegistry {
    * @param {object} [schema] OpenAI function schema，或裸 JSON Schema。
    *   插件和 MCP 工具必须带 schema，否则模型看不到它——注册了也调不到。
    */
-  registerTool(name, fn, schema) {
+  registerTool(name, fn, schema, outputSchema) {
     this.tools.set(name, fn);
+    if (outputSchema) this.outputs.set(name, outputSchema);
+    else this.outputs.delete(name);
     const normalized = normalizeToolSchema(name, schema);
     if (normalized) {
       this.schemas.set(name, normalized);
@@ -326,6 +343,27 @@ class ToolRegistry {
   unregisterTool(name) {
     this.tools.delete(name);
     this.schemas.delete(name);
+    this.outputs.delete(name);
+  }
+
+  setOutputSchema(name, schema) {
+    if (schema) this.outputs.set(name, schema);
+    else this.outputs.delete(name);
+  }
+
+  /** 执行后按声明的输出 schema 校验；不支持的 schema 写法会自动跳过 */
+  async _runTool(name, params, ctx, fn) {
+    const result = await fn(params, ctx);
+    const schema = this.outputs.get(name);
+    if (!schema) return result;
+    const errors = validateOutput(schema, result);
+    if (errors.length) {
+      return {
+        ok: false,
+        error: `工具 ${name} 的输出不符合声明: ${errors.join('; ')}`,
+      };
+    }
+    return result;
   }
 
   hasTool(name) { return this.tools.has(name); }
@@ -376,7 +414,7 @@ class ToolRegistry {
       try { key = resolveSafePath(p.path || p.filePath, this.policy); } catch { key = null; }
     }
     if (!key) {
-      try { return await fn(p, ctx); } catch (err) { return this._toolError(err); }
+      try { return await this._runTool(name, p, ctx, fn); } catch (err) { return this._toolError(err); }
     }
 
     const prev = this._writeChains.get(key) || Promise.resolve();
@@ -386,7 +424,7 @@ class ToolRegistry {
     this._writeChains.set(key, chain);
     try {
       await prev;
-      return await fn(p, ctx);
+      return await this._runTool(name, p, ctx, fn);
     } catch (err) {
       return this._toolError(err);
     } finally {

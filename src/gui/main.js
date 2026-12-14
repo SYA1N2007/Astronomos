@@ -754,6 +754,8 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false, sandbox: false,
+      // 不加载拼写词典：输入框是任务指令/代码，拼写检查没有价值还拖慢启动。
+      spellcheck: false,
     },
   });
   if (saved.maximized) {

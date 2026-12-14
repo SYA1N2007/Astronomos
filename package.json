@@ -1,6 +1,6 @@
 {
   "name": "personal-agent",
-  "version": "1.5.17",
+  "version": "1.5.18",
   "description": "Open-source autonomous AI agent — CLI and desktop GUI",
   "main": "src/gui/main.js",
   "bin": {
@@ -42,7 +42,8 @@
     "test:v161": "node test-v161.js",
     "test:v162": "node test-v162.js",
     "test:v163": "node test-v163.js",
-    "test:v164": "node test-v164.js"
+    "test:v164": "node test-v164.js",
+    "test:v165": "node test-v165.js"
   },
   "license": "MIT",
   "devDependencies": {
@@ -81,7 +82,8 @@
       "!**/*.key",
       "!**/*.p12",
       "!**/*.pfx",
-      "!**/*.log"
+      "!**/*.log",
+      "!src/gui/renderer/fonts/**"
     ],
     "win": {
       "icon": "build/icon.ico",
@@ -99,6 +101,11 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
-    }
+    },
+    "electronLanguages": [
+      "en-US",
+      "zh-CN"
+    ],
+    "compression": "maximum"
   }
 }

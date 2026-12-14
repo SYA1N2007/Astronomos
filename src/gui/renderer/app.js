@@ -175,6 +175,18 @@ function renderSubagentPanel() {
   updateSubagentBadge();
 }
 
+// 多个子代理同时流式输出时，主进程已按 80ms 合批；渲染层再并一次，
+// 避免把整块面板 innerHTML 反复重建导致滚动卡顿。
+let subagentPaintTimer = null;
+function scheduleSubagentPanel() {
+  if (!subagentPaintTimer) {
+    subagentPaintTimer = setTimeout(() => {
+      subagentPaintTimer = null;
+      renderSubagentPanel();
+    }, 60);
+  }
+}
+
 function upsertSubagent(sessionId, summary) {
   // 会话已经关掉了还收到迟到的子代理事件：忽略。
   // 否则 subagents 里会重新长出一条孤儿记录，谁也再看不到它。
@@ -186,7 +198,7 @@ function upsertSubagent(sessionId, summary) {
   const s = sessions.find((x) => x.id === sessionId);
   if (s) s.subagents = [...list];
   renderSessions();
-  if (sessionId === activeId) renderSubagentPanel();
+  if (sessionId === activeId) scheduleSubagentPanel();
 }
 
 function removeSubagent(sessionId, id) {
@@ -199,7 +211,7 @@ function removeSubagent(sessionId, id) {
   const s = sessions.find((x) => x.id === sessionId);
   if (s) s.subagents = [...list];
   renderSessions();
-  if (sessionId === activeId) renderSubagentPanel();
+  if (sessionId === activeId) scheduleSubagentPanel();
 }
 
 $('subagent-btn').addEventListener('click', () => {
